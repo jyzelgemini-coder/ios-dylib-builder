@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <cmath>
 #include <vector>
 #include <set>
@@ -21,29 +22,27 @@ struct Enemy {
     bool isAlive() const { return hp > 0.0f; }
 };
 
-// --- 2. Verified Binary Offsets (client ARM64) ---
+// --- 2. Binary Offsets (client ARM64) ---
 static uintptr_t g_baseAddr = 0;
 
-constexpr uintptr_t OFFSET_WORLD_MGR       = 0x37819f0; // Local player & world manager
-constexpr uintptr_t OFFSET_ENTITY_MAP      = 0x3781a58; // Active entity std::map
-constexpr uintptr_t OFFSET_ENTITY_MAP_ALT  = 0x37819d8; // Secondary entity registry in .bss
-constexpr uintptr_t OFFSET_CAMERA_MGR      = 0x38ed678; // NeoX Camera manager
-constexpr uintptr_t OFFSET_PLAYER_CAM      = 0x339d238; // Player camera controller
+constexpr uintptr_t OFFSET_WORLD_MGR       = 0x37819f0;
+constexpr uintptr_t OFFSET_ENTITY_MAP      = 0x3781a58;
+constexpr uintptr_t OFFSET_ENTITY_MAP_ALT  = 0x37819d8;
+constexpr uintptr_t OFFSET_CAMERA_MGR      = 0x38ed678;
+constexpr uintptr_t OFFSET_PLAYER_CAM      = 0x339d238;
 
-// Entity struct offsets
-constexpr uintptr_t OFFSET_LOCAL_CONT      = 0xf80;     // WorldMgr -> local container
-constexpr uintptr_t OFFSET_LOCAL_ENT       = 0x18;      // Container -> local Entity*
-constexpr uintptr_t OFFSET_ENT_POS_X       = 0x1c;      // Entity -> float X
-constexpr uintptr_t OFFSET_ENT_POS_Y       = 0x20;      // Entity -> float Y (feet)
-constexpr uintptr_t OFFSET_ENT_POS_Z       = 0x24;      // Entity -> float Z
-constexpr uintptr_t OFFSET_ENT_HEAD_Y      = 0x44;      // Entity -> float Y (head)
-constexpr uintptr_t OFFSET_ENT_STATE       = 0x54;      // Entity -> int32 state/team ID
+constexpr uintptr_t OFFSET_LOCAL_CONT      = 0xf80;
+constexpr uintptr_t OFFSET_LOCAL_ENT       = 0x18;
+constexpr uintptr_t OFFSET_ENT_POS_X       = 0x1c;
+constexpr uintptr_t OFFSET_ENT_POS_Y       = 0x20;
+constexpr uintptr_t OFFSET_ENT_POS_Z       = 0x24;
+constexpr uintptr_t OFFSET_ENT_HEAD_Y      = 0x44;
+constexpr uintptr_t OFFSET_ENT_STATE       = 0x54;
 
-// Camera & controller offsets
-constexpr uintptr_t OFFSET_ACTIVE_CAM      = 0x28;      // CameraMgr -> active Camera*
-constexpr uintptr_t OFFSET_CAM_W2C_VTABLE  = 0x168;     // Camera vtable -> WorldToCamera(this, Vec3* out, const Vec3* in)
-constexpr uintptr_t OFFSET_CAM_W2S_VTABLE  = 0x178;     // Camera vtable -> WorldToScreen(this, const Vec3* in, Vec2* out)
-constexpr uintptr_t OFFSET_CAM_ROT         = 0x48;      // PlayerCamCtrl -> rotation target
+constexpr uintptr_t OFFSET_ACTIVE_CAM      = 0x28;
+constexpr uintptr_t OFFSET_CAM_W2C_VTABLE  = 0x168;
+constexpr uintptr_t OFFSET_CAM_W2S_VTABLE  = 0x178;
+constexpr uintptr_t OFFSET_CAM_ROT         = 0x48;
 
 typedef void (*EngineW2CFn)(void *camera, Vec3 *outCamPos, const Vec3 *inWorldPos);
 typedef void (*EngineW2SFn)(void *camera, const Vec3 *inWorldPos, Vec2 *outScreenPos);
@@ -384,7 +383,7 @@ static UIWindow *GetKeyWindow(void) {
         [self.menuContainer addSubview:self.enemyLocButton];
 
         self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 53, 110, 14)];
-        self.statusLabel.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightSemibold];
+        self.statusLabel.font = [UIFont boldSystemFontOfSize:9];
         self.statusLabel.textAlignment = NSTextAlignmentCenter;
         self.statusLabel.textColor = [UIColor colorWithRed:0.4 green:1.0 blue:0.4 alpha:1.0];
         self.statusLabel.text = @"CAM:-- | ENT:0";

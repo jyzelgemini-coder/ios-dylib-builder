@@ -2,12 +2,13 @@
 #import <QuartzCore/QuartzCore.h>
 #include <cmath>
 #include <vector>
+#include <set>
 #include <cfloat>
 #include <cstring>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 
-// --- 1. Basic Math & Entity Structures ---
+// --- 1. Basic Math & Enemy Structures ---
 struct Vec2 { float x, y; };
 struct Vec3 { float x, y, z; };
 
@@ -20,31 +21,34 @@ struct Enemy {
     bool isAlive() const { return hp > 0.0f; }
 };
 
-// --- 2. Extracted Binary Offsets (client ARM64) ---
+// --- 2. Verified Binary Offsets (client ARM64) ---
 static uintptr_t g_baseAddr = 0;
 
-// Global pointer offsets relative to ASLR image base
-constexpr uintptr_t OFFSET_WORLD_MGR       = 0x37819f0; // World / Scene manager pointer
-constexpr uintptr_t OFFSET_CAMERA_MGR      = 0x38ed678; // NeoX Camera manager pointer
-constexpr uintptr_t OFFSET_PLAYER_CAM      = 0x339d238; // Player camera controller pointer
-constexpr uintptr_t OFFSET_W2S_FUNC        = 0xb78d94;  // C++ Camera::WorldToScreen implementation
+constexpr uintptr_t OFFSET_WORLD_MGR       = 0x37819f0; // Local player & world manager
+constexpr uintptr_t OFFSET_ENTITY_MAP      = 0x3781a58; // Active entity std::map (from CLOSEST_ENEMY_LOOP)
+constexpr uintptr_t OFFSET_ENTITY_MAP_ALT  = 0x37819d8; // Secondary entity registry in .bss
+constexpr uintptr_t OFFSET_CAMERA_MGR      = 0x38ed678; // NeoX Camera manager
+constexpr uintptr_t OFFSET_PLAYER_CAM      = 0x339d238; // Player camera controller
 
-// Struct chain offsets inside heap objects
-constexpr uintptr_t OFFSET_ENTITY_CONT     = 0xf80;     // WorldMgr -> entity container
-constexpr uintptr_t OFFSET_ENTITY_LIST_PTR = 0x18;      // Container -> entity array base
-constexpr uintptr_t OFFSET_ENTITY_COUNT    = 0x20;      // Container -> active entity count
+// Local player & entity struct offsets (verified in CLOSEST_ENEMY_LOOP)
+constexpr uintptr_t OFFSET_LOCAL_CONT      = 0xf80;     // WorldMgr -> local container
+constexpr uintptr_t OFFSET_LOCAL_ENT       = 0x18;      // Container -> local Entity*
 constexpr uintptr_t OFFSET_ENT_POS_X       = 0x1c;      // Entity -> float X
-constexpr uintptr_t OFFSET_ENT_POS_Y       = 0x20;      // Entity -> float Y (feet/root)
+constexpr uintptr_t OFFSET_ENT_POS_Y       = 0x20;      // Entity -> float Y (feet)
 constexpr uintptr_t OFFSET_ENT_POS_Z       = 0x24;      // Entity -> float Z
-constexpr uintptr_t OFFSET_ENT_HEAD_Y      = 0x44;      // Entity -> float head/upper Y
+constexpr uintptr_t OFFSET_ENT_HEAD_Y      = 0x44;      // Entity -> float Y (head)
 constexpr uintptr_t OFFSET_ENT_STATE       = 0x54;      // Entity -> int32 state/team ID
 
+// Camera & controller offsets (verified in W2S_CPP, WORLD_TO_CAMERA & GET_ROTATION_TARGET)
 constexpr uintptr_t OFFSET_ACTIVE_CAM      = 0x28;      // CameraMgr -> active Camera*
-constexpr uintptr_t OFFSET_CAM_MATRIX      = 0x100;     // Camera* -> 4x4 View-Projection matrix
-constexpr uintptr_t OFFSET_CAM_POS         = 0x80;      // Camera* -> Vec3 world position
-constexpr uintptr_t OFFSET_CAM_ROT         = 0x48;      // PlayerCamCtrl -> Vec2 (pitch, yaw)
+constexpr uintptr_t OFFSET_CAM_W2C_VTABLE  = 0x168;     // Camera vtable -> WorldToCamera(this, Vec3*, Vec3*)
+constexpr uintptr_t OFFSET_CAM_W2S_VTABLE  = 0x178;     // Camera vtable -> WorldToScreen(this, Vec3*, Vec2*)
+constexpr uintptr_t OFFSET_CAM_ROT         = 0x48;      // PlayerCamCtrl -> rotation target
 
-// --- 3. Safe Memory Helpers (Prevents EXC_BAD_ACCESS in Lobby) ---
+typedef void (*EngineW2CFn)(void *camera, const Vec3 *worldPos, Vec3 *outCamPos);
+typedef void (*EngineW2SFn)(void *camera, const Vec3 *worldPos, Vec2 *outScreenPos);
+
+// --- 3. Crash-Safe Memory Helpers ---
 template <typename T>
 bool SafeRead(uintptr_t addr, T &out) {
     if (addr < 0x10000ULL) return false;
@@ -77,27 +81,58 @@ uintptr_t SafeReadPtr(uintptr_t addr) {
     return ptr;
 }
 
-// --- 4. 3D World to 2D Screen Projection ---
-bool WorldToScreen(const Vec3& world, const float m[16], float screenW, float screenH, Vec2& out) {
-    float clipX = world.x * m[0] + world.y * m[4] + world.z * m[8]  + m[12];
-    float clipY = world.x * m[1] + world.y * m[5] + world.z * m[9]  + m[13];
-    float clipW = world.x * m[3] + world.y * m[7] + world.z * m[11] + m[15];
-
-    if (clipW < 0.01f) return false; // Behind camera
-
-    float ndcX = clipX / clipW;
-    float ndcY = clipY / clipW;
-
-    out.x = (screenW * 0.5f) * (1.0f + ndcX);
-    out.y = (screenH * 0.5f) * (1.0f - ndcY);
-    return true;
+// --- 4. Native Camera World-to-Screen Projection ---
+uintptr_t GetActiveCamera() {
+    if (!g_baseAddr) return 0;
+    uintptr_t camMgr = SafeReadPtr(g_baseAddr + OFFSET_CAMERA_MGR);
+    if (!camMgr) return 0;
+    return SafeReadPtr(camMgr + OFFSET_ACTIVE_CAM);
 }
 
-// --- 5. Aim Angle Calculation (NeoX Y-Up Space) ---
-Vec2 CalcAimAngles(const Vec3& camPos, const Vec3& targetPos) {
-    float dx = targetPos.x - camPos.x;
-    float dy = targetPos.y - camPos.y;
-    float dz = targetPos.z - camPos.z;
+bool EngineWorldToScreen(uintptr_t activeCam, const Vec3 &world, float screenW, float screenH, Vec2 &out) {
+    if (!activeCam) return false;
+    uintptr_t vtable = SafeReadPtr(activeCam + 0x0);
+    if (!vtable) return false;
+
+    // 1. Check camera-space depth via WorldToCamera (vtable + 0x168) to ignore enemies behind camera
+    uintptr_t w2cAddr = SafeReadPtr(vtable + OFFSET_CAM_W2C_VTABLE);
+    if (w2cAddr) {
+        Vec3 camSpace = { 0.0f, 0.0f, 0.0f };
+        EngineW2CFn w2c = (EngineW2CFn)w2cAddr;
+        w2c((void *)activeCam, &world, &camSpace);
+        if (!std::isfinite(camSpace.z) || camSpace.z <= 0.1f) return false;
+    }
+
+    // 2. Project to screen via WorldToScreen (vtable + 0x178)
+    uintptr_t w2sAddr = SafeReadPtr(vtable + OFFSET_CAM_W2S_VTABLE);
+    if (!w2sAddr) return false;
+
+    Vec2 rawOut = { -1.0f, -1.0f };
+    EngineW2SFn w2s = (EngineW2SFn)w2sAddr;
+    w2s((void *)activeCam, &world, &rawOut);
+
+    if (!std::isfinite(rawOut.x) || !std::isfinite(rawOut.y)) return false;
+
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale < 1.0) scale = 1.0;
+
+    if (rawOut.x > screenW || rawOut.y > screenH) {
+        out.x = rawOut.x / (float)scale;
+        out.y = rawOut.y / (float)scale;
+    } else {
+        out.x = rawOut.x;
+        out.y = rawOut.y;
+    }
+
+    return (out.x >= -50.0f && out.x <= screenW + 50.0f &&
+            out.y >= -50.0f && out.y <= screenH + 50.0f);
+}
+
+// --- 5. Aim Angle Calculation ---
+Vec2 CalcAimAngles(const Vec3 &eyePos, const Vec3 &targetPos) {
+    float dx = targetPos.x - eyePos.x;
+    float dy = targetPos.y - eyePos.y;
+    float dz = targetPos.z - eyePos.z;
     float horizDist = sqrtf(dx * dx + dz * dz);
 
     float yaw   = atan2f(dx, dz) * (180.0f / (float)M_PI);
@@ -105,98 +140,120 @@ Vec2 CalcAimAngles(const Vec3& camPos, const Vec3& targetPos) {
     return { pitch, yaw };
 }
 
-// --- 6. Read & Write Game State ---
-std::vector<Enemy> ReadEnemies() {
-    std::vector<Enemy> list;
-    if (!g_baseAddr) return list;
-
+// --- 6. Local Player & Entity Map Reader ---
+uintptr_t GetLocalEntity() {
+    if (!g_baseAddr) return 0;
     uintptr_t worldMgr = SafeReadPtr(g_baseAddr + OFFSET_WORLD_MGR);
-    if (!worldMgr) return list;
+    if (!worldMgr) return 0;
 
-    uintptr_t container = SafeReadPtr(worldMgr + OFFSET_ENTITY_CONT);
-    if (!container) return list;
+    uintptr_t container = SafeReadPtr(worldMgr + OFFSET_LOCAL_CONT);
+    if (!container) return 0;
 
-    uintptr_t arrayHolder = SafeReadPtr(container + 0x0);
-    if (!arrayHolder) return list;
+    uintptr_t holder = SafeReadPtr(container + 0x0);
+    if (!holder) return 0;
 
-    uintptr_t arrayBase = SafeReadPtr(arrayHolder + OFFSET_ENTITY_LIST_PTR);
-    if (!arrayBase) return list;
+    return SafeReadPtr(holder + OFFSET_LOCAL_ENT);
+}
 
-    int32_t count = 0;
-    SafeRead<int32_t>(arrayHolder + OFFSET_ENTITY_COUNT, count);
-    if (count <= 0 || count > 120) count = 60; // Cap scan range safely
+bool ReadEntityPos(uintptr_t entAddr, Vec3 &outHeadPos, int32_t &outState) {
+    float x = 0.0f, y = 0.0f, z = 0.0f, headY = 0.0f;
+    if (!SafeRead<float>(entAddr + OFFSET_ENT_POS_X, x) ||
+        !SafeRead<float>(entAddr + OFFSET_ENT_POS_Y, y) ||
+        !SafeRead<float>(entAddr + OFFSET_ENT_POS_Z, z)) {
+        return false;
+    }
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+    if (fabsf(x) < 0.01f && fabsf(z) < 0.01f) return false;
 
-    int32_t localState = 0;
-    uintptr_t localEnt = SafeReadPtr(arrayBase);
-    if (localEnt) {
-        SafeRead<int32_t>(localEnt + OFFSET_ENT_STATE, localState);
+    if (!SafeRead<float>(entAddr + OFFSET_ENT_HEAD_Y, headY) ||
+        !std::isfinite(headY) || fabsf(headY - y) > 3.0f) {
+        headY = y + 1.65f;
     }
 
-    for (int32_t i = 1; i < count; ++i) {
-        uintptr_t entAddr = SafeReadPtr(arrayBase + (i * sizeof(uintptr_t)));
-        if (!entAddr || entAddr == localEnt) continue;
+    SafeRead<int32_t>(entAddr + OFFSET_ENT_STATE, outState);
+    outHeadPos = { x, headY, z };
+    return true;
+}
 
-        float x = 0.0f, y = 0.0f, z = 0.0f, headY = 0.0f;
-        int32_t state = 0;
+static void CollectFromTree(uintptr_t mapAddr,
+                            uintptr_t localEnt,
+                            uintptr_t localVtable,
+                            int32_t localState,
+                            std::set<uintptr_t> &seenEntities,
+                            std::vector<Enemy> &outList) {
+    uintptr_t beginNode = SafeReadPtr(mapAddr + 0x0);
+    uintptr_t endNode   = mapAddr + 0x8;
+    if (!beginNode || beginNode == endNode) return;
 
-        if (!SafeRead<float>(entAddr + OFFSET_ENT_POS_X, x) ||
-            !SafeRead<float>(entAddr + OFFSET_ENT_POS_Y, y) ||
-            !SafeRead<float>(entAddr + OFFSET_ENT_POS_Z, z)) {
-            continue;
+    // Iterative libc++ std::__tree traversal with cycle & node-count protection
+    std::vector<uintptr_t> stack;
+    std::set<uintptr_t> visitedNodes;
+    uintptr_t rootNode = SafeReadPtr(endNode + 0x0);
+    if (rootNode) stack.push_back(rootNode);
+    stack.push_back(beginNode);
+
+    while (!stack.empty() && visitedNodes.size() < 256) {
+        uintptr_t node = stack.back();
+        stack.pop_back();
+
+        if (!node || node == endNode || visitedNodes.count(node)) continue;
+        visitedNodes.insert(node);
+
+        uintptr_t left  = SafeReadPtr(node + 0x0);
+        uintptr_t right = SafeReadPtr(node + 0x8);
+        if (left && left != endNode)   stack.push_back(left);
+        if (right && right != endNode) stack.push_back(right);
+
+        // Check standard libc++ std::pair<int32_t, Entity*> value slots (+0x28 and +0x20)
+        const uintptr_t valueOffsets[2] = { 0x28, 0x20 };
+        for (uintptr_t vOff : valueOffsets) {
+            uintptr_t entAddr = SafeReadPtr(node + vOff);
+            if (!entAddr || entAddr == localEnt || seenEntities.count(entAddr)) continue;
+
+            uintptr_t vtable = SafeReadPtr(entAddr + 0x0);
+            if (localVtable != 0 && vtable != localVtable) continue;
+
+            Vec3 headPos;
+            int32_t state = 0;
+            if (ReadEntityPos(entAddr, headPos, state)) {
+                seenEntities.insert(entAddr);
+                Enemy e;
+                e.address    = entAddr;
+                e.headPos    = headPos;
+                e.hp         = (state >= 0) ? 100.0f : 0.0f;
+                e.isKnocked  = false;
+                e.isTeammate = (localState != 0 && state == localState);
+                outList.push_back(e);
+                break;
+            }
         }
+    }
+}
 
-        // Skip uninitialized origin entities
-        if (fabsf(x) < 0.01f && fabsf(z) < 0.01f) continue;
+std::vector<Enemy> ReadEnemies(Vec3 &outLocalEyePos, bool &hasLocalEye) {
+    std::vector<Enemy> list;
+    hasLocalEye = false;
+    if (!g_baseAddr) return list;
 
-        if (!SafeRead<float>(entAddr + OFFSET_ENT_HEAD_Y, headY) || fabsf(headY - y) > 3.0f) {
-            headY = y + 1.65f; // Fallback standing head height in NeoX meters
-        }
+    uintptr_t localEnt = GetLocalEntity();
+    uintptr_t localVtable = 0;
+    int32_t localState = 0;
 
-        SafeRead<int32_t>(entAddr + OFFSET_ENT_STATE, state);
+    if (localEnt) {
+        localVtable = SafeReadPtr(localEnt + 0x0);
+        hasLocalEye = ReadEntityPos(localEnt, outLocalEyePos, localState);
+    }
 
-        Enemy e;
-        e.address    = entAddr;
-        e.headPos    = { x, headY, z };
-        e.hp         = (state >= 0) ? 100.0f : 0.0f;
-        e.isKnocked  = false;
-        e.isTeammate = (localState != 0 && state == localState);
-        list.push_back(e);
+    std::set<uintptr_t> seenEntities;
+    CollectFromTree(g_baseAddr + OFFSET_ENTITY_MAP, localEnt, localVtable, localState, seenEntities, list);
+    if (list.empty()) {
+        CollectFromTree(g_baseAddr + OFFSET_ENTITY_MAP_ALT, localEnt, localVtable, localState, seenEntities, list);
     }
 
     return list;
 }
 
-bool ReadViewMatrix(float outMatrix[16]) {
-    if (!g_baseAddr) return false;
-    uintptr_t camMgr = SafeReadPtr(g_baseAddr + OFFSET_CAMERA_MGR);
-    if (!camMgr) return false;
-
-    uintptr_t activeCam = SafeReadPtr(camMgr + OFFSET_ACTIVE_CAM);
-    if (!activeCam) return false;
-
-    vm_size_t outSize = sizeof(float) * 16;
-    kern_return_t kr = vm_read_overwrite(
-        mach_task_self(),
-        (vm_address_t)(activeCam + OFFSET_CAM_MATRIX),
-        sizeof(float) * 16,
-        (vm_address_t)outMatrix,
-        &outSize
-    );
-    return (kr == KERN_SUCCESS && outSize == sizeof(float) * 16);
-}
-
-bool ReadCameraPos(Vec3 &outPos) {
-    if (!g_baseAddr) return false;
-    uintptr_t camMgr = SafeReadPtr(g_baseAddr + OFFSET_CAMERA_MGR);
-    if (!camMgr) return false;
-
-    uintptr_t activeCam = SafeReadPtr(camMgr + OFFSET_ACTIVE_CAM);
-    if (!activeCam) return false;
-
-    return SafeRead<Vec3>(activeCam + OFFSET_CAM_POS, outPos);
-}
-
-void WriteCameraAngles(const Vec2& angles) {
+void WriteCameraAngles(const Vec2 &angles) {
     if (!g_baseAddr) return;
     uintptr_t camRoot = SafeReadPtr(g_baseAddr + OFFSET_PLAYER_CAM);
     if (!camRoot) return;
@@ -226,11 +283,17 @@ static UIWindow *GetKeyWindow(void) {
 #pragma clang diagnostic pop
 }
 
-// --- 8. Overlay & Frame Loop ---
+// --- 8. Overlay, Under-Map Toggle Buttons & Frame Loop ---
 @interface ModOverlay : NSObject
 @property (nonatomic, strong) CAShapeLayer *espLayer;
+@property (nonatomic, strong) UIView *menuContainer;
+@property (nonatomic, strong) UIButton *aimLockButton;
+@property (nonatomic, strong) UIButton *enemyLocButton;
+@property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, assign) uintptr_t lockedTargetAddr;
+@property (nonatomic, assign) BOOL aimLockEnabled;
+@property (nonatomic, assign) BOOL enemyLocEnabled;
 @end
 
 @implementation ModOverlay
@@ -244,11 +307,14 @@ static UIWindow *GetKeyWindow(void) {
 
 - (void)start {
     g_baseAddr = (uintptr_t)_dyld_get_image_header(0);
+    self.aimLockEnabled = YES;
+    self.enemyLocEnabled = YES;
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIWindow *window = GetKeyWindow();
         if (!window) return;
 
+        // 1. ESP Snapline Layer
         self.espLayer = [CAShapeLayer layer];
         self.espLayer.frame = window.bounds;
         self.espLayer.strokeColor = [UIColor redColor].CGColor;
@@ -256,26 +322,120 @@ static UIWindow *GetKeyWindow(void) {
         self.espLayer.lineWidth = 1.5;
         [window.layer addSublayer:self.espLayer];
 
+        // 2. Control Panel Directly Under Top-Left Minimap (draggable)
+        self.menuContainer = [[UIView alloc] initWithFrame:CGRectMake(10, 132, 118, 68)];
+        self.menuContainer.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.65];
+        self.menuContainer.layer.cornerRadius = 6;
+        self.menuContainer.layer.borderWidth = 1.0;
+        self.menuContainer.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.25].CGColor;
+
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
+        [self.menuContainer addGestureRecognizer:pan];
+
+        self.aimLockButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        self.aimLockButton.frame = CGRectMake(4, 4, 110, 21);
+        self.aimLockButton.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+        self.aimLockButton.layer.cornerRadius = 4;
+        [self.aimLockButton addTarget:self action:@selector(toggleAimLock) forControlEvents:UIControlEventTouchUpInside];
+        [self.menuContainer addSubview:self.aimLockButton];
+
+        self.enemyLocButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        self.enemyLocButton.frame = CGRectMake(4, 28, 110, 21);
+        self.enemyLocButton.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+        self.enemyLocButton.layer.cornerRadius = 4;
+        [self.enemyLocButton addTarget:self action:@selector(toggleEnemyLoc) forControlEvents:UIControlEventTouchUpInside];
+        [self.menuContainer addSubview:self.enemyLocButton];
+
+        self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 51, 110, 14)];
+        self.statusLabel.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightSemibold];
+        self.statusLabel.textAlignment = NSTextAlignmentCenter;
+        self.statusLabel.textColor = [UIColor colorWithRed:0.4 green:1.0 blue:0.4 alpha:1.0];
+        self.statusLabel.text = @"CAM:-- | ENT:0";
+        [self.menuContainer addSubview:self.statusLabel];
+
+        [self refreshButtonStyles];
+        [window addSubview:self.menuContainer];
+
+        // 3. Frame Loop
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
         [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     });
 }
 
-- (void)onFrame {
-    UIWindow *window = GetKeyWindow();
-    if (window && !CGRectEqualToRect(self.espLayer.frame, window.bounds)) {
-        self.espLayer.frame = window.bounds;
+- (void)refreshButtonStyles {
+    if (self.aimLockEnabled) {
+        [self.aimLockButton setTitle:@"AIM Lock: ON" forState:UIControlStateNormal];
+        self.aimLockButton.backgroundColor = [UIColor colorWithRed:0.12 green:0.55 blue:0.22 alpha:0.92];
+        [self.aimLockButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    } else {
+        [self.aimLockButton setTitle:@"AIM Lock: OFF" forState:UIControlStateNormal];
+        self.aimLockButton.backgroundColor = [UIColor colorWithRed:0.55 green:0.15 blue:0.15 alpha:0.85];
+        [self.aimLockButton setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
     }
 
-    float viewMatrix[16];
-    if (!ReadViewMatrix(viewMatrix)) {
+    if (self.enemyLocEnabled) {
+        [self.enemyLocButton setTitle:@"Enemy Loc: ON" forState:UIControlStateNormal];
+        self.enemyLocButton.backgroundColor = [UIColor colorWithRed:0.12 green:0.55 blue:0.22 alpha:0.92];
+        [self.enemyLocButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    } else {
+        [self.enemyLocButton setTitle:@"Enemy Loc: OFF" forState:UIControlStateNormal];
+        self.enemyLocButton.backgroundColor = [UIColor colorWithRed:0.55 green:0.15 blue:0.15 alpha:0.85];
+        [self.enemyLocButton setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
+    }
+}
+
+- (void)toggleAimLock {
+    self.aimLockEnabled = !self.aimLockEnabled;
+    if (!self.aimLockEnabled) {
+        self.lockedTargetAddr = 0;
+    }
+    [self refreshButtonStyles];
+}
+
+- (void)toggleEnemyLoc {
+    self.enemyLocEnabled = !self.enemyLocEnabled;
+    if (!self.enemyLocEnabled) {
+        self.espLayer.path = nil;
+    }
+    [self refreshButtonStyles];
+}
+
+- (void)handleDrag:(UIPanGestureRecognizer *)pan {
+    UIView *view = pan.view;
+    if (!view || !view.superview) return;
+    CGPoint delta = [pan translationInView:view.superview];
+    view.center = CGPointMake(view.center.x + delta.x, view.center.y + delta.y);
+    [pan setTranslation:CGPointZero inView:view.superview];
+}
+
+- (void)onFrame {
+    UIWindow *window = GetKeyWindow();
+    if (window) {
+        if (!CGRectEqualToRect(self.espLayer.frame, window.bounds)) {
+            self.espLayer.frame = window.bounds;
+        }
+        if (self.menuContainer.superview != window) {
+            [window addSubview:self.menuContainer];
+        }
+        [window bringSubviewToFront:self.menuContainer];
+    }
+
+    uintptr_t activeCam = GetActiveCamera();
+    Vec3 localEyePos = { 0.0f, 0.0f, 0.0f };
+    bool hasLocalEye = false;
+    std::vector<Enemy> enemies = ReadEnemies(localEyePos, hasLocalEye);
+
+    self.statusLabel.text = [NSString stringWithFormat:@"CAM:%s | ENT:%lu",
+                             activeCam ? "ON" : "OFF",
+                             (unsigned long)enemies.size()];
+
+    if (!activeCam || (!self.enemyLocEnabled && !self.aimLockEnabled)) {
         self.espLayer.path = nil;
         return;
     }
 
     CGSize screen = self.espLayer.bounds.size;
-    std::vector<Enemy> enemies = ReadEnemies();
-    UIBezierPath *linesPath = [UIBezierPath bezierPath];
+    UIBezierPath *linesPath = self.enemyLocEnabled ? [UIBezierPath bezierPath] : nil;
 
     const Enemy *lockedEnemy = nullptr;
     const Enemy *closestEnemy = nullptr;
@@ -286,34 +446,39 @@ static UIWindow *GetKeyWindow(void) {
         if (e.isTeammate || !e.isAlive() || e.isKnocked) continue;
 
         Vec2 screenPos;
-        if (WorldToScreen(e.headPos, viewMatrix, screen.width, screen.height, screenPos)) {
-            [linesPath moveToPoint:CGPointMake(screen.width * 0.5f, 0.0f)];
-            [linesPath addLineToPoint:CGPointMake(screenPos.x, screenPos.y)];
-
-            if (e.address == self.lockedTargetAddr) {
-                lockedEnemy = &e;
+        if (EngineWorldToScreen(activeCam, e.headPos, screen.width, screen.height, screenPos)) {
+            if (self.enemyLocEnabled && linesPath) {
+                [linesPath moveToPoint:CGPointMake(screen.width * 0.5f, 0.0f)];
+                [linesPath addLineToPoint:CGPointMake(screenPos.x, screenPos.y)];
             }
 
-            float dx = screenPos.x - screenCenter.x;
-            float dy = screenPos.y - screenCenter.y;
-            float dist = sqrtf(dx * dx + dy * dy);
-            if (dist < bestDist2D) {
-                bestDist2D = dist;
-                closestEnemy = &e;
+            if (self.aimLockEnabled) {
+                if (e.address == self.lockedTargetAddr) {
+                    lockedEnemy = &e;
+                }
+
+                float dx = screenPos.x - screenCenter.x;
+                float dy = screenPos.y - screenCenter.y;
+                float dist = sqrtf(dx * dx + dy * dy);
+                if (dist < bestDist2D) {
+                    bestDist2D = dist;
+                    closestEnemy = &e;
+                }
             }
         }
     }
 
-    self.espLayer.path = linesPath.CGPath;
+    self.espLayer.path = (self.enemyLocEnabled && linesPath) ? linesPath.CGPath : nil;
 
-    const Enemy *activeTarget = lockedEnemy ? lockedEnemy : closestEnemy;
-    Vec3 camPos;
-    if (activeTarget && ReadCameraPos(camPos)) {
-        self.lockedTargetAddr = activeTarget->address;
-        Vec2 aimAngles = CalcAimAngles(camPos, activeTarget->headPos);
-        WriteCameraAngles(aimAngles);
-    } else {
-        self.lockedTargetAddr = 0;
+    if (self.aimLockEnabled) {
+        const Enemy *activeTarget = lockedEnemy ? lockedEnemy : closestEnemy;
+        if (activeTarget && hasLocalEye) {
+            self.lockedTargetAddr = activeTarget->address;
+            Vec2 aimAngles = CalcAimAngles(localEyePos, activeTarget->headPos);
+            WriteCameraAngles(aimAngles);
+        } else {
+            self.lockedTargetAddr = 0;
+        }
     }
 }
 

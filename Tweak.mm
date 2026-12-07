@@ -45,7 +45,6 @@ constexpr uintptr_t OFFSET_CAM_W2C_VTABLE  = 0x168;     // Camera vtable -> Worl
 constexpr uintptr_t OFFSET_CAM_W2S_VTABLE  = 0x178;     // Camera vtable -> WorldToScreen(this, const Vec3* in, Vec2* out)
 constexpr uintptr_t OFFSET_CAM_ROT         = 0x48;      // PlayerCamCtrl -> rotation target
 
-// Corrected argument order matching disassembly at 0x100b795dc / 0x100b795e8
 typedef void (*EngineW2CFn)(void *camera, Vec3 *outCamPos, const Vec3 *inWorldPos);
 typedef void (*EngineW2SFn)(void *camera, const Vec3 *inWorldPos, Vec2 *outScreenPos);
 
@@ -102,7 +101,6 @@ bool EngineWorldToScreen(uintptr_t activeCam, const Vec3 &world, float screenW, 
     uintptr_t vtable = SafeReadPtr(activeCam + 0x0);
     if (!IsValidBinaryVtable(vtable)) return false;
 
-    // 1. Check depth in front of camera via WorldToCamera (x0=cam, x1=outCamPos, x2=inWorldPos)
     uintptr_t w2cAddr = SafeReadPtr(vtable + OFFSET_CAM_W2C_VTABLE);
     if (w2cAddr) {
         Vec3 camSpace = { 0.0f, 0.0f, 0.0f };
@@ -111,7 +109,6 @@ bool EngineWorldToScreen(uintptr_t activeCam, const Vec3 &world, float screenW, 
         if (!std::isfinite(camSpace.z) || camSpace.z <= 0.1f) return false;
     }
 
-    // 2. Project to 2D screen coordinates via WorldToScreen (x0=cam, x1=inWorldPos, x2=outScreenPos)
     uintptr_t w2sAddr = SafeReadPtr(vtable + OFFSET_CAM_W2S_VTABLE);
     if (!w2sAddr) return false;
 
@@ -205,7 +202,6 @@ static bool TryAddEntityCandidate(uintptr_t candidate,
         float dx = headPos.x - localEyePos.x;
         float dz = headPos.z - localEyePos.z;
         float distSq = dx * dx + dz * dz;
-        // Skip self-attached subcomponents (< 0.5m) and out-of-range objects (> 1000m)
         if (distSq < 0.25f || distSq > 1000000.0f) return false;
     }
 
@@ -249,7 +245,6 @@ static void CollectFromTree(uintptr_t mapAddr,
         if (left && left != endNode)   stack.push_back(left);
         if (right && right != endNode) stack.push_back(right);
 
-        // Check direct Entity* slots (+0x28, +0x20) and wrapped holder (+0x18)
         const uintptr_t valueOffsets[2] = { 0x28, 0x20 };
         for (uintptr_t vOff : valueOffsets) {
             uintptr_t rawPtr = SafeReadPtr(node + vOff);
@@ -298,7 +293,6 @@ void WriteCameraAngles(const Vec2 &anglesDeg) {
     if (!SafeRead<Vec2>(camCtrl + OFFSET_CAM_ROT, current)) return;
     if (!std::isfinite(current.x) || !std::isfinite(current.y)) return;
 
-    // Auto-detect whether controller stores radians ([-2*pi, 2*pi]) or degrees
     constexpr float kDegToRad = (float)M_PI / 180.0f;
     bool isRadians = (fabsf(current.x) <= 6.5f && fabsf(current.y) <= 6.5f);
 
@@ -359,7 +353,6 @@ static UIWindow *GetKeyWindow(void) {
         UIWindow *window = GetKeyWindow();
         if (!window) return;
 
-        // 1. ESP Snapline Layer
         self.espLayer = [CAShapeLayer layer];
         self.espLayer.frame = window.bounds;
         self.espLayer.strokeColor = [UIColor redColor].CGColor;
@@ -367,7 +360,6 @@ static UIWindow *GetKeyWindow(void) {
         self.espLayer.lineWidth = 1.5;
         [window.layer addSublayer:self.espLayer];
 
-        // 2. Draggable Control Box Directly Under Top-Left Minimap
         self.menuContainer = [[UIView alloc] initWithFrame:CGRectMake(12, 125, 118, 70)];
         self.menuContainer.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.68];
         self.menuContainer.layer.cornerRadius = 6;
@@ -401,7 +393,6 @@ static UIWindow *GetKeyWindow(void) {
         [self refreshButtonStyles];
         [window addSubview:self.menuContainer];
 
-        // 3. Frame Loop
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
         [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     });
@@ -450,14 +441,17 @@ static UIWindow *GetKeyWindow(void) {
     if (!view || !view.superview) return;
     CGPoint delta = [pan translationInView:view.superview];
     view.center = CGPointMake(view.center.x + delta.x, view.center.y + delta.y);
-    [pan setTranslation:CGPointZero inView:view.superview];
+    [pan setTranslation:CGPointMake(0.0f, 0.0f) inView:view.superview];
 }
 
 - (void)onFrame {
     UIWindow *window = GetKeyWindow();
     if (window) {
-        if (!CGRectEqualToRect(self.espLayer.frame, window.bounds)) {
-            self.espLayer.frame = window.bounds;
+        CGRect bounds = window.bounds;
+        CGRect frame = self.espLayer.frame;
+        if (frame.origin.x != bounds.origin.x || frame.origin.y != bounds.origin.y ||
+            frame.size.width != bounds.size.width || frame.size.height != bounds.size.height) {
+            self.espLayer.frame = bounds;
         }
         if (self.menuContainer.superview != window) {
             [window addSubview:self.menuContainer];

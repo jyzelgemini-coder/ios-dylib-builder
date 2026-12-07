@@ -9,22 +9,25 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
       - name: Compile ARM64 iOS Dylib
         run: |
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          clang++ -dynamiclib -arch arm64 \
+          xcrun --sdk iphoneos clang++ -dynamiclib -arch arm64 \
             -isysroot "$SDK_PATH" \
             -miphoneos-version-min=13.0 \
             -std=c++17 \
             -fobjc-arc \
-            -framework UIKit -framework Foundation -framework QuartzCore \
+            -framework UIKit \
+            -framework Foundation \
+            -framework QuartzCore \
+            -framework CoreGraphics \
             Tweak.mm -o mycheat.dylib
           codesign -f -s - mycheat.dylib
 
       - name: Upload Dylib Artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v4
         with:
           name: mycheat-dylib
           path: mycheat.dylib

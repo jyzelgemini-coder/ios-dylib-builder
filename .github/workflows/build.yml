@@ -1,1 +1,27 @@
+name: Build iOS Dylib
 
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Compile ARM64 iOS Dylib
+        run: |
+          xcrun --sdk iphoneos clang++ -dynamiclib -arch arm64 \
+            -miphoneos-version-min=12.0 \
+            -fobjc-arc \
+            -framework UIKit -framework Foundation -framework QuartzCore \
+            Tweak.mm -o mycheat.dylib
+          codesign -f -s - mycheat.dylib
+
+      - name: Upload Dylib Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mycheat-dylib
+          path: mycheat.dylib

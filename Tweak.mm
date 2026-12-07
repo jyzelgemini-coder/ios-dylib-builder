@@ -4,9 +4,10 @@
 #include <vector>
 #include <cfloat>
 #include <cstring>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 
-// --- 1. Basic Math & Enemy Structures ---
+// --- 1. Basic Math & Entity Structures ---
 struct Vec2 { float x, y; };
 struct Vec3 { float x, y, z; };
 
@@ -19,20 +20,70 @@ struct Enemy {
     bool isAlive() const { return hp > 0.0f; }
 };
 
-// --- 2. Game Offsets (Replace 0x0 with real offsets from Ghidra) ---
+// --- 2. Extracted Binary Offsets (client ARM64) ---
 static uintptr_t g_baseAddr = 0;
-constexpr uintptr_t OFFSET_ENTITY_LIST = 0x0;
-constexpr uintptr_t OFFSET_VIEW_MATRIX = 0x0;
-constexpr uintptr_t OFFSET_CAMERA_POS  = 0x0;
-constexpr uintptr_t OFFSET_CAMERA_ROT  = 0x0;
 
-// --- 3. 3D World to 2D Screen Projection ---
+// Global pointer offsets relative to ASLR image base
+constexpr uintptr_t OFFSET_WORLD_MGR       = 0x37819f0; // World / Scene manager pointer
+constexpr uintptr_t OFFSET_CAMERA_MGR      = 0x38ed678; // NeoX Camera manager pointer
+constexpr uintptr_t OFFSET_PLAYER_CAM      = 0x339d238; // Player camera controller pointer
+constexpr uintptr_t OFFSET_W2S_FUNC        = 0xb78d94;  // C++ Camera::WorldToScreen implementation
+
+// Struct chain offsets inside heap objects
+constexpr uintptr_t OFFSET_ENTITY_CONT     = 0xf80;     // WorldMgr -> entity container
+constexpr uintptr_t OFFSET_ENTITY_LIST_PTR = 0x18;      // Container -> entity array base
+constexpr uintptr_t OFFSET_ENTITY_COUNT    = 0x20;      // Container -> active entity count
+constexpr uintptr_t OFFSET_ENT_POS_X       = 0x1c;      // Entity -> float X
+constexpr uintptr_t OFFSET_ENT_POS_Y       = 0x20;      // Entity -> float Y (feet/root)
+constexpr uintptr_t OFFSET_ENT_POS_Z       = 0x24;      // Entity -> float Z
+constexpr uintptr_t OFFSET_ENT_HEAD_Y      = 0x44;      // Entity -> float head/upper Y
+constexpr uintptr_t OFFSET_ENT_STATE       = 0x54;      // Entity -> int32 state/team ID
+
+constexpr uintptr_t OFFSET_ACTIVE_CAM      = 0x28;      // CameraMgr -> active Camera*
+constexpr uintptr_t OFFSET_CAM_MATRIX      = 0x100;     // Camera* -> 4x4 View-Projection matrix
+constexpr uintptr_t OFFSET_CAM_POS         = 0x80;      // Camera* -> Vec3 world position
+constexpr uintptr_t OFFSET_CAM_ROT         = 0x48;      // PlayerCamCtrl -> Vec2 (pitch, yaw)
+
+// --- 3. Safe Memory Helpers (Prevents EXC_BAD_ACCESS in Lobby) ---
+template <typename T>
+bool SafeRead(uintptr_t addr, T &out) {
+    if (addr < 0x10000ULL) return false;
+    vm_size_t outSize = sizeof(T);
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(),
+        (vm_address_t)addr,
+        sizeof(T),
+        (vm_address_t)&out,
+        &outSize
+    );
+    return (kr == KERN_SUCCESS && outSize == sizeof(T));
+}
+
+template <typename T>
+bool SafeWrite(uintptr_t addr, const T &val) {
+    if (addr < 0x10000ULL) return false;
+    kern_return_t kr = vm_write(
+        mach_task_self(),
+        (vm_address_t)addr,
+        (vm_offset_t)&val,
+        sizeof(T)
+    );
+    return (kr == KERN_SUCCESS);
+}
+
+uintptr_t SafeReadPtr(uintptr_t addr) {
+    uintptr_t ptr = 0;
+    if (!SafeRead<uintptr_t>(addr, ptr)) return 0;
+    return ptr;
+}
+
+// --- 4. 3D World to 2D Screen Projection ---
 bool WorldToScreen(const Vec3& world, const float m[16], float screenW, float screenH, Vec2& out) {
     float clipX = world.x * m[0] + world.y * m[4] + world.z * m[8]  + m[12];
     float clipY = world.x * m[1] + world.y * m[5] + world.z * m[9]  + m[13];
     float clipW = world.x * m[3] + world.y * m[7] + world.z * m[11] + m[15];
 
-    if (clipW < 0.01f) return false; // Enemy is behind camera
+    if (clipW < 0.01f) return false; // Behind camera
 
     float ndcX = clipX / clipW;
     float ndcY = clipY / clipW;
@@ -42,41 +93,121 @@ bool WorldToScreen(const Vec3& world, const float m[16], float screenW, float sc
     return true;
 }
 
-// --- 4. Aim Angle Calculation ---
+// --- 5. Aim Angle Calculation (NeoX Y-Up Space) ---
 Vec2 CalcAimAngles(const Vec3& camPos, const Vec3& targetPos) {
     float dx = targetPos.x - camPos.x;
     float dy = targetPos.y - camPos.y;
     float dz = targetPos.z - camPos.z;
     float horizDist = sqrtf(dx * dx + dz * dz);
 
-    float yaw   = atan2f(dx, dz) * (180.0f / M_PI);
-    float pitch = -atan2f(dy, horizDist) * (180.0f / M_PI);
+    float yaw   = atan2f(dx, dz) * (180.0f / (float)M_PI);
+    float pitch = -atan2f(dy, horizDist) * (180.0f / (float)M_PI);
     return { pitch, yaw };
 }
 
-// --- 5. Read & Write Game Memory ---
+// --- 6. Read & Write Game State ---
 std::vector<Enemy> ReadEnemies() {
     std::vector<Enemy> list;
-    if (!g_baseAddr || !OFFSET_ENTITY_LIST) return list;
-    // Populate Enemy structs from (g_baseAddr + OFFSET_ENTITY_LIST) once offsets are mapped
+    if (!g_baseAddr) return list;
+
+    uintptr_t worldMgr = SafeReadPtr(g_baseAddr + OFFSET_WORLD_MGR);
+    if (!worldMgr) return list;
+
+    uintptr_t container = SafeReadPtr(worldMgr + OFFSET_ENTITY_CONT);
+    if (!container) return list;
+
+    uintptr_t arrayHolder = SafeReadPtr(container + 0x0);
+    if (!arrayHolder) return list;
+
+    uintptr_t arrayBase = SafeReadPtr(arrayHolder + OFFSET_ENTITY_LIST_PTR);
+    if (!arrayBase) return list;
+
+    int32_t count = 0;
+    SafeRead<int32_t>(arrayHolder + OFFSET_ENTITY_COUNT, count);
+    if (count <= 0 || count > 120) count = 60; // Cap scan range safely
+
+    int32_t localState = 0;
+    uintptr_t localEnt = SafeReadPtr(arrayBase);
+    if (localEnt) {
+        SafeRead<int32_t>(localEnt + OFFSET_ENT_STATE, localState);
+    }
+
+    for (int32_t i = 1; i < count; ++i) {
+        uintptr_t entAddr = SafeReadPtr(arrayBase + (i * sizeof(uintptr_t)));
+        if (!entAddr || entAddr == localEnt) continue;
+
+        float x = 0.0f, y = 0.0f, z = 0.0f, headY = 0.0f;
+        int32_t state = 0;
+
+        if (!SafeRead<float>(entAddr + OFFSET_ENT_POS_X, x) ||
+            !SafeRead<float>(entAddr + OFFSET_ENT_POS_Y, y) ||
+            !SafeRead<float>(entAddr + OFFSET_ENT_POS_Z, z)) {
+            continue;
+        }
+
+        // Skip uninitialized origin entities
+        if (fabsf(x) < 0.01f && fabsf(z) < 0.01f) continue;
+
+        if (!SafeRead<float>(entAddr + OFFSET_ENT_HEAD_Y, headY) || fabsf(headY - y) > 3.0f) {
+            headY = y + 1.65f; // Fallback standing head height in NeoX meters
+        }
+
+        SafeRead<int32_t>(entAddr + OFFSET_ENT_STATE, state);
+
+        Enemy e;
+        e.address    = entAddr;
+        e.headPos    = { x, headY, z };
+        e.hp         = (state >= 0) ? 100.0f : 0.0f;
+        e.isKnocked  = false;
+        e.isTeammate = (localState != 0 && state == localState);
+        list.push_back(e);
+    }
+
     return list;
 }
 
 bool ReadViewMatrix(float outMatrix[16]) {
-    if (!g_baseAddr || !OFFSET_VIEW_MATRIX) return false;
-    std::memcpy(outMatrix, (void*)(g_baseAddr + OFFSET_VIEW_MATRIX), sizeof(float) * 16);
-    return true;
+    if (!g_baseAddr) return false;
+    uintptr_t camMgr = SafeReadPtr(g_baseAddr + OFFSET_CAMERA_MGR);
+    if (!camMgr) return false;
+
+    uintptr_t activeCam = SafeReadPtr(camMgr + OFFSET_ACTIVE_CAM);
+    if (!activeCam) return false;
+
+    vm_size_t outSize = sizeof(float) * 16;
+    kern_return_t kr = vm_read_overwrite(
+        mach_task_self(),
+        (vm_address_t)(activeCam + OFFSET_CAM_MATRIX),
+        sizeof(float) * 16,
+        (vm_address_t)outMatrix,
+        &outSize
+    );
+    return (kr == KERN_SUCCESS && outSize == sizeof(float) * 16);
 }
 
-Vec3 ReadCameraPos() {
-    return *(Vec3*)(g_baseAddr + OFFSET_CAMERA_POS);
+bool ReadCameraPos(Vec3 &outPos) {
+    if (!g_baseAddr) return false;
+    uintptr_t camMgr = SafeReadPtr(g_baseAddr + OFFSET_CAMERA_MGR);
+    if (!camMgr) return false;
+
+    uintptr_t activeCam = SafeReadPtr(camMgr + OFFSET_ACTIVE_CAM);
+    if (!activeCam) return false;
+
+    return SafeRead<Vec3>(activeCam + OFFSET_CAM_POS, outPos);
 }
 
 void WriteCameraAngles(const Vec2& angles) {
-    *(Vec2*)(g_baseAddr + OFFSET_CAMERA_ROT) = angles;
+    if (!g_baseAddr) return;
+    uintptr_t camRoot = SafeReadPtr(g_baseAddr + OFFSET_PLAYER_CAM);
+    if (!camRoot) return;
+
+    uintptr_t camCtrl = SafeReadPtr(camRoot + 0x0);
+    if (!camCtrl) return;
+
+    SafeWrite<Vec2>(camCtrl + OFFSET_CAM_ROT, angles);
 }
 
-// --- 6. Active iOS Window Helper ---
+// --- 7. Active iOS Window Helper ---
 static UIWindow *GetKeyWindow(void) {
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -95,7 +226,7 @@ static UIWindow *GetKeyWindow(void) {
 #pragma clang diagnostic pop
 }
 
-// --- 7. Overlay & Frame Loop (ESP Snaplines + Aim Lock) ---
+// --- 8. Overlay & Frame Loop ---
 @interface ModOverlay : NSObject
 @property (nonatomic, strong) CAShapeLayer *espLayer;
 @property (nonatomic, strong) CADisplayLink *displayLink;
@@ -131,8 +262,16 @@ static UIWindow *GetKeyWindow(void) {
 }
 
 - (void)onFrame {
+    UIWindow *window = GetKeyWindow();
+    if (window && !CGRectEqualToRect(self.espLayer.frame, window.bounds)) {
+        self.espLayer.frame = window.bounds;
+    }
+
     float viewMatrix[16];
-    if (!ReadViewMatrix(viewMatrix)) return;
+    if (!ReadViewMatrix(viewMatrix)) {
+        self.espLayer.path = nil;
+        return;
+    }
 
     CGSize screen = self.espLayer.bounds.size;
     std::vector<Enemy> enemies = ReadEnemies();
@@ -144,21 +283,17 @@ static UIWindow *GetKeyWindow(void) {
     Vec2 screenCenter = { (float)screen.width * 0.5f, (float)screen.height * 0.5f };
 
     for (const Enemy &e : enemies) {
-        // Skip teammates, dead enemies, and knocked enemies
         if (e.isTeammate || !e.isAlive() || e.isKnocked) continue;
 
         Vec2 screenPos;
         if (WorldToScreen(e.headPos, viewMatrix, screen.width, screen.height, screenPos)) {
-            // Draw red line from top-center of screen to enemy head
             [linesPath moveToPoint:CGPointMake(screen.width * 0.5f, 0.0f)];
             [linesPath addLineToPoint:CGPointMake(screenPos.x, screenPos.y)];
 
-            // Keep lock on current target if still alive and not knocked
             if (e.address == self.lockedTargetAddr) {
                 lockedEnemy = &e;
             }
 
-            // Track closest valid enemy to crosshair
             float dx = screenPos.x - screenCenter.x;
             float dy = screenPos.y - screenCenter.y;
             float dist = sqrtf(dx * dx + dy * dy);
@@ -171,11 +306,10 @@ static UIWindow *GetKeyWindow(void) {
 
     self.espLayer.path = linesPath.CGPath;
 
-    // Lock onto current enemy until dead/knocked, then switch to nearest valid enemy
     const Enemy *activeTarget = lockedEnemy ? lockedEnemy : closestEnemy;
-    if (activeTarget) {
+    Vec3 camPos;
+    if (activeTarget && ReadCameraPos(camPos)) {
         self.lockedTargetAddr = activeTarget->address;
-        Vec3 camPos = ReadCameraPos();
         Vec2 aimAngles = CalcAimAngles(camPos, activeTarget->headPos);
         WriteCameraAngles(aimAngles);
     } else {

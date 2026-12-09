@@ -73,7 +73,7 @@ static int (*orig_access)(const char *, int) = nullptr;
 
 static bool IsHiddenPath(const char *path) {
     if (!path) return false;
-    if (g_selfImagePath[0] != '\0' && strcmp(path, g_selfImagePath) == 0) return true;
+    if (g_selfImagePath[0] != ' ' && strcmp(path, g_selfImagePath) == 0) return true;
     return (strstr(path, "mycheat.dylib") != nullptr);
 }
 
@@ -305,7 +305,7 @@ static void InstallAntiDetection(void) {
         g_selfHeader = (const struct mach_header *)info.dli_fbase;
         if (info.dli_fname) {
             strncpy(g_selfImagePath, info.dli_fname, sizeof(g_selfImagePath) - 1);
-            g_selfImagePath[sizeof(g_selfImagePath) - 1] = '\0';
+            g_selfImagePath[sizeof(g_selfImagePath) - 1] = ' ';
         }
     }
 

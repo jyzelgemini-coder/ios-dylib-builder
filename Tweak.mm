@@ -72,10 +72,11 @@ static int (*orig_stat)(const char *, struct stat *) = nullptr;
 static int (*orig_lstat)(const char *, struct stat *) = nullptr;
 static int (*orig_access)(const char *, int) = nullptr;
 static struct dirent *(*orig_readdir)(DIR *) = nullptr;
+static int (*orig_readdir_r)(DIR *, struct dirent *, struct dirent **) = nullptr;
 
 static void ResetAppKeychainOnce(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if ([defaults boolForKey:@"kModKeychainClearedV1"]) return;
+    if ([defaults boolForKey:@"kModKeychainClearedV2"]) return;
 
     typedef OSStatus (*SecItemDeleteFn)(CFDictionaryRef query);
     SecItemDeleteFn pSecItemDelete = (SecItemDeleteFn)dlsym(RTLD_DEFAULT, "SecItemDelete");
@@ -99,13 +100,13 @@ static void ResetAppKeychainOnce(void) {
         }
     }
 
-    [defaults setBool:YES forKey:@"kModKeychainClearedV1"];
+    [defaults setBool:YES forKey:@"kModKeychainClearedV2"];
     [defaults synchronize];
 }
 
 static bool IsHiddenPath(const char *path) {
     if (!path) return false;
-    if (g_selfImagePath[0] != 0 && strcmp(path, g_selfImagePath) == 0) return true;
+    if (g_selfImagePath[0] != '\0' && strcmp(path, g_selfImagePath) == 0) return true;
     return (strstr(path, "mycheat.dylib") != nullptr);
 }
 
@@ -203,6 +204,21 @@ static struct dirent *hooked_readdir(DIR *dirp) {
     return nullptr;
 }
 
+static int hooked_readdir_r(DIR *dirp, struct dirent *entry, struct dirent **result) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    int (*fn)(DIR *, struct dirent *, struct dirent **) = orig_readdir_r ? orig_readdir_r : &readdir_r;
+#pragma clang diagnostic pop
+    int ret = 0;
+    while ((ret = fn(dirp, entry, result)) == 0 && result && *result != nullptr) {
+        if (strstr((*result)->d_name, "mycheat.dylib") != nullptr) {
+            continue;
+        }
+        return 0;
+    }
+    return ret;
+}
+
 static void *hooked_dlsym(void *handle, const char *symbol) {
     if (symbol) {
         if (strcmp(symbol, "_dyld_image_count") == 0)            return (void *)hooked_dyld_image_count;
@@ -213,6 +229,7 @@ static void *hooked_dlsym(void *handle, const char *symbol) {
         if (strcmp(symbol, "lstat") == 0)                        return (void *)hooked_lstat;
         if (strcmp(symbol, "access") == 0)                       return (void *)hooked_access;
         if (strcmp(symbol, "readdir") == 0)                      return (void *)hooked_readdir;
+        if (strcmp(symbol, "readdir_r") == 0)                    return (void *)hooked_readdir_r;
     }
     return orig_dlsym ? orig_dlsym(handle, symbol) : dlsym(handle, symbol);
 }
@@ -346,13 +363,17 @@ static void InstallAntiDetection(void) {
     orig_lstat = &lstat;
     orig_access = &access;
     orig_readdir = &readdir;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    orig_readdir_r = &readdir_r;
+#pragma clang diagnostic pop
 
     Dl_info info;
     if (dladdr((void *)&InstallAntiDetection, &info) != 0) {
         g_selfHeader = (const struct mach_header *)info.dli_fbase;
         if (info.dli_fname) {
             strncpy(g_selfImagePath, info.dli_fname, sizeof(g_selfImagePath) - 1);
-            g_selfImagePath[sizeof(g_selfImagePath) - 1] = 0;
+            g_selfImagePath[sizeof(g_selfImagePath) - 1] = '\0';
         }
     }
 
@@ -365,7 +386,8 @@ static void InstallAntiDetection(void) {
         { "_stat",                         (void *)hooked_stat,                         (void **)&orig_stat },
         { "_lstat",                        (void *)hooked_lstat,                        (void **)&orig_lstat },
         { "_access",                       (void *)hooked_access,                       (void **)&orig_access },
-        { "_readdir",                      (void *)hooked_readdir,                      (void **)&orig_readdir }
+        { "_readdir",                      (void *)hooked_readdir,                      (void **)&orig_readdir },
+        { "_readdir_r",                    (void *)hooked_readdir_r,                    (void **)&orig_readdir_r }
     };
     const size_t bindingCount = sizeof(bindings) / sizeof(bindings[0]);
 
@@ -828,6 +850,7 @@ static UIWindow *GetKeyWindow(void) {
 - (void)onFrame {
     uintptr_t activeCam = GetActiveCamera();
 
+    // Keep UIWindow completely clean during title screen, login, and lobby
     if (!activeCam) {
         [self detachUI];
         return;

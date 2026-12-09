@@ -312,6 +312,9 @@ static UIWindow *GetKeyWindow(void) {
                 for (UIWindow *window in windowScene.windows) {
                     if (window.isKeyWindow) return window;
                 }
+                if (windowScene.windows.count > 0) {
+                    return windowScene.windows.firstObject;
+                }
             }
         }
     }
@@ -329,9 +332,11 @@ static UIWindow *GetKeyWindow(void) {
 @property (nonatomic, strong) UIButton *enemyLocButton;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) CADisplayLink *displayLink;
+@property (nonatomic, strong) NSTimer *attachTimer;
 @property (nonatomic, assign) uintptr_t lockedTargetAddr;
 @property (nonatomic, assign) BOOL aimLockEnabled;
 @property (nonatomic, assign) BOOL enemyLocEnabled;
+@property (nonatomic, assign) BOOL isAttached;
 @end
 
 @implementation ModOverlay
@@ -348,53 +353,73 @@ static UIWindow *GetKeyWindow(void) {
     self.aimLockEnabled = YES;
     self.enemyLocEnabled = YES;
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIWindow *window = GetKeyWindow();
-        if (!window) return;
-
-        self.espLayer = [CAShapeLayer layer];
-        self.espLayer.frame = window.bounds;
-        self.espLayer.strokeColor = [UIColor redColor].CGColor;
-        self.espLayer.fillColor = [UIColor clearColor].CGColor;
-        self.espLayer.lineWidth = 1.5;
-        [window.layer addSublayer:self.espLayer];
-
-        self.menuContainer = [[UIView alloc] initWithFrame:CGRectMake(12, 125, 118, 70)];
-        self.menuContainer.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.68];
-        self.menuContainer.layer.cornerRadius = 6;
-        self.menuContainer.layer.borderWidth = 1.0;
-        self.menuContainer.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.25].CGColor;
-
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
-        [self.menuContainer addGestureRecognizer:pan];
-
-        self.aimLockButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.aimLockButton.frame = CGRectMake(4, 4, 110, 22);
-        self.aimLockButton.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
-        self.aimLockButton.layer.cornerRadius = 4;
-        [self.aimLockButton addTarget:self action:@selector(toggleAimLock) forControlEvents:UIControlEventTouchUpInside];
-        [self.menuContainer addSubview:self.aimLockButton];
-
-        self.enemyLocButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.enemyLocButton.frame = CGRectMake(4, 29, 110, 22);
-        self.enemyLocButton.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
-        self.enemyLocButton.layer.cornerRadius = 4;
-        [self.enemyLocButton addTarget:self action:@selector(toggleEnemyLoc) forControlEvents:UIControlEventTouchUpInside];
-        [self.menuContainer addSubview:self.enemyLocButton];
-
-        self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 53, 110, 14)];
-        self.statusLabel.font = [UIFont boldSystemFontOfSize:9];
-        self.statusLabel.textAlignment = NSTextAlignmentCenter;
-        self.statusLabel.textColor = [UIColor colorWithRed:0.4 green:1.0 blue:0.4 alpha:1.0];
-        self.statusLabel.text = @"CAM:-- | ENT:0";
-        [self.menuContainer addSubview:self.statusLabel];
-
-        [self refreshButtonStyles];
-        [window addSubview:self.menuContainer];
-
-        self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
-        [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.attachTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                            target:self
+                                                          selector:@selector(tryAttachToWindow)
+                                                          userInfo:nil
+                                                           repeats:YES];
     });
+}
+
+- (void)tryAttachToWindow {
+    if (self.isAttached) {
+        [self.attachTimer invalidate];
+        self.attachTimer = nil;
+        return;
+    }
+
+    UIWindow *window = GetKeyWindow();
+    if (!window || window.bounds.size.width <= 0 || window.bounds.size.height <= 0) {
+        return;
+    }
+
+    self.isAttached = YES;
+    [self.attachTimer invalidate];
+    self.attachTimer = nil;
+
+    self.espLayer = [CAShapeLayer layer];
+    self.espLayer.frame = window.bounds;
+    self.espLayer.strokeColor = [UIColor redColor].CGColor;
+    self.espLayer.fillColor = [UIColor clearColor].CGColor;
+    self.espLayer.lineWidth = 1.5;
+    [window.layer addSublayer:self.espLayer];
+
+    self.menuContainer = [[UIView alloc] initWithFrame:CGRectMake(12, 125, 118, 70)];
+    self.menuContainer.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.68];
+    self.menuContainer.layer.cornerRadius = 6;
+    self.menuContainer.layer.borderWidth = 1.0;
+    self.menuContainer.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.25].CGColor;
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
+    [self.menuContainer addGestureRecognizer:pan];
+
+    self.aimLockButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.aimLockButton.frame = CGRectMake(4, 4, 110, 22);
+    self.aimLockButton.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+    self.aimLockButton.layer.cornerRadius = 4;
+    [self.aimLockButton addTarget:self action:@selector(toggleAimLock) forControlEvents:UIControlEventTouchUpInside];
+    [self.menuContainer addSubview:self.aimLockButton];
+
+    self.enemyLocButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.enemyLocButton.frame = CGRectMake(4, 29, 110, 22);
+    self.enemyLocButton.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+    self.enemyLocButton.layer.cornerRadius = 4;
+    [self.enemyLocButton addTarget:self action:@selector(toggleEnemyLoc) forControlEvents:UIControlEventTouchUpInside];
+    [self.menuContainer addSubview:self.enemyLocButton];
+
+    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(4, 53, 110, 14)];
+    self.statusLabel.font = [UIFont boldSystemFontOfSize:9];
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    self.statusLabel.textColor = [UIColor colorWithRed:0.4 green:1.0 blue:0.4 alpha:1.0];
+    self.statusLabel.text = @"CAM:-- | ENT:0";
+    [self.menuContainer addSubview:self.statusLabel];
+
+    [self refreshButtonStyles];
+    [window addSubview:self.menuContainer];
+
+    self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
+    [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
 }
 
 - (void)refreshButtonStyles {
@@ -451,6 +476,9 @@ static UIWindow *GetKeyWindow(void) {
         if (frame.origin.x != bounds.origin.x || frame.origin.y != bounds.origin.y ||
             frame.size.width != bounds.size.width || frame.size.height != bounds.size.height) {
             self.espLayer.frame = bounds;
+        }
+        if (self.espLayer.superlayer != window.layer) {
+            [window.layer addSublayer:self.espLayer];
         }
         if (self.menuContainer.superview != window) {
             [window addSubview:self.menuContainer];

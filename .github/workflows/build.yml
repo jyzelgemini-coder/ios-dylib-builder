@@ -1,4 +1,4 @@
-name: Build iOS Dylib
+name: Build Ready IPA
 
 on:
   push:
@@ -27,8 +27,35 @@ jobs:
             Tweak.mm -o mycheat.dylib
           codesign -f -s - mycheat.dylib
 
-      - name: Upload Dylib Artifact
+      - name: Pack Ready-to-Sign IPA
+        run: |
+          unzip -q clean.ipa -d ipa_work
+          APP_DIR=$(find ipa_work/Payload -maxdepth 1 -name "*.app" | head -n 1)
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP_DIR/Info.plist")
+          mkdir -p "$APP_DIR/Frameworks"
+          cp mycheat.dylib "$APP_DIR/Frameworks/mycheat.dylib"
+
+          python3 - "$APP_DIR/$EXEC_NAME" << 'EOF'
+          import struct, sys
+          path = sys.argv[1]
+          data = bytearray(open(path, "rb").read())
+          magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack_from("<IIIIIIII", data, 0)
+          assert magic == 0xFEEDFACF, "Expected ARM64 Mach-O"
+          dylib_path = b"@rpath/mycheat.dylib\x00"
+          padded = dylib_path + b"\x00" * ((8 - (len(dylib_path) % 8)) % 8)
+          cmdsize = 24 + len(padded)
+          cmd = struct.pack("<IIIIII", 0xC, cmdsize, 24, 2, 0x10000, 0x10000) + padded
+          offset = 32 + sizeofcmds
+          assert all(b == 0 for b in data[offset:offset + cmdsize]), "No header padding available"
+          data[offset:offset + cmdsize] = cmd
+          struct.pack_into("<II", data, 16, ncmds + 1, sizeofcmds + cmdsize)
+          open(path, "wb").write(data)
+          EOF
+
+          cd ipa_work && zip -qr ../ROS-Legacy-Ready.ipa Payload
+
+      - name: Upload Ready IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mycheat-dylib
-          path: mycheat.dylib
+          name: ROS-Legacy-Ready-IPA
+          path: ROS-Legacy-Ready.ipa

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cerrno>
 #include <dlfcn.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <mach/mach.h>
@@ -58,7 +59,7 @@ constexpr float kAimSmooth     = 0.22f;            // Per-frame angle smoothing 
 typedef void (*EngineW2CFn)(void *camera, Vec3 *outCamPos, const Vec3 *inWorldPos);
 typedef void (*EngineW2SFn)(void *camera, const Vec3 *inWorldPos, Vec2 *outScreenPos);
 
-// --- 3. Multi-Image __DATA Rebinding & File-Scan Cloaking ---
+// --- 3. Keychain Device-ID Reset & Multi-Layer Cloaking ---
 static char g_selfImagePath[1024] = { 0 };
 static const struct mach_header *g_selfHeader = nullptr;
 
@@ -70,10 +71,41 @@ static void *(*orig_dlsym)(void *, const char *) = nullptr;
 static int (*orig_stat)(const char *, struct stat *) = nullptr;
 static int (*orig_lstat)(const char *, struct stat *) = nullptr;
 static int (*orig_access)(const char *, int) = nullptr;
+static struct dirent *(*orig_readdir)(DIR *) = nullptr;
+
+static void ResetAppKeychainOnce(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults boolForKey:@"kModKeychainClearedV1"]) return;
+
+    typedef OSStatus (*SecItemDeleteFn)(CFDictionaryRef query);
+    SecItemDeleteFn pSecItemDelete = (SecItemDeleteFn)dlsym(RTLD_DEFAULT, "SecItemDelete");
+    CFTypeRef *pKSecClass = (CFTypeRef *)dlsym(RTLD_DEFAULT, "kSecClass");
+
+    const char *secClasses[] = {
+        "kSecClassGenericPassword",
+        "kSecClassInternetPassword",
+        "kSecClassCertificate",
+        "kSecClassKey",
+        "kSecClassIdentity"
+    };
+
+    if (pSecItemDelete && pKSecClass && *pKSecClass) {
+        for (const char *clsName : secClasses) {
+            CFTypeRef *pVal = (CFTypeRef *)dlsym(RTLD_DEFAULT, clsName);
+            if (pVal && *pVal) {
+                NSDictionary *query = @{ (__bridge id)(*pKSecClass): (__bridge id)(*pVal) };
+                pSecItemDelete((__bridge CFDictionaryRef)query);
+            }
+        }
+    }
+
+    [defaults setBool:YES forKey:@"kModKeychainClearedV1"];
+    [defaults synchronize];
+}
 
 static bool IsHiddenPath(const char *path) {
     if (!path) return false;
-    if (g_selfImagePath[0] != ' ' && strcmp(path, g_selfImagePath) == 0) return true;
+    if (g_selfImagePath[0] != 0 && strcmp(path, g_selfImagePath) == 0) return true;
     return (strstr(path, "mycheat.dylib") != nullptr);
 }
 
@@ -159,6 +191,18 @@ static int hooked_access(const char *path, int mode) {
     return orig_access ? orig_access(path, mode) : access(path, mode);
 }
 
+static struct dirent *hooked_readdir(DIR *dirp) {
+    struct dirent *(*fn)(DIR *) = orig_readdir ? orig_readdir : &readdir;
+    struct dirent *entry = nullptr;
+    while ((entry = fn(dirp)) != nullptr) {
+        if (strstr(entry->d_name, "mycheat.dylib") != nullptr) {
+            continue;
+        }
+        return entry;
+    }
+    return nullptr;
+}
+
 static void *hooked_dlsym(void *handle, const char *symbol) {
     if (symbol) {
         if (strcmp(symbol, "_dyld_image_count") == 0)            return (void *)hooked_dyld_image_count;
@@ -168,6 +212,7 @@ static void *hooked_dlsym(void *handle, const char *symbol) {
         if (strcmp(symbol, "stat") == 0)                         return (void *)hooked_stat;
         if (strcmp(symbol, "lstat") == 0)                        return (void *)hooked_lstat;
         if (strcmp(symbol, "access") == 0)                       return (void *)hooked_access;
+        if (strcmp(symbol, "readdir") == 0)                      return (void *)hooked_readdir;
     }
     return orig_dlsym ? orig_dlsym(handle, symbol) : dlsym(handle, symbol);
 }
@@ -267,7 +312,6 @@ static void RebindImageSymbols(const struct mach_header_64 *header,
     }
 }
 
-// Swizzle NSFileManager methods so bundle directory scans skip mycheat.dylib
 static BOOL (*orig_fileExistsAtPath)(id, SEL, NSString *) = nullptr;
 static NSArray<NSString *> *(*orig_contentsOfDir)(id, SEL, NSString *, NSError **) = nullptr;
 
@@ -291,6 +335,8 @@ static NSArray<NSString *> *swizzled_contentsOfDir(id self, SEL _cmd, NSString *
 }
 
 static void InstallAntiDetection(void) {
+    ResetAppKeychainOnce();
+
     orig_dyld_image_count = &_dyld_image_count;
     orig_dyld_get_image_name = &_dyld_get_image_name;
     orig_dyld_get_image_header = &_dyld_get_image_header;
@@ -299,13 +345,14 @@ static void InstallAntiDetection(void) {
     orig_stat = &stat;
     orig_lstat = &lstat;
     orig_access = &access;
+    orig_readdir = &readdir;
 
     Dl_info info;
     if (dladdr((void *)&InstallAntiDetection, &info) != 0) {
         g_selfHeader = (const struct mach_header *)info.dli_fbase;
         if (info.dli_fname) {
             strncpy(g_selfImagePath, info.dli_fname, sizeof(g_selfImagePath) - 1);
-            g_selfImagePath[sizeof(g_selfImagePath) - 1] = ' ';
+            g_selfImagePath[sizeof(g_selfImagePath) - 1] = 0;
         }
     }
 
@@ -317,14 +364,14 @@ static void InstallAntiDetection(void) {
         { "_dlsym",                        (void *)hooked_dlsym,                        (void **)&orig_dlsym },
         { "_stat",                         (void *)hooked_stat,                         (void **)&orig_stat },
         { "_lstat",                        (void *)hooked_lstat,                        (void **)&orig_lstat },
-        { "_access",                       (void *)hooked_access,                       (void **)&orig_access }
+        { "_access",                       (void *)hooked_access,                       (void **)&orig_access },
+        { "_readdir",                      (void *)hooked_readdir,                      (void **)&orig_readdir }
     };
     const size_t bindingCount = sizeof(bindings) / sizeof(bindings[0]);
 
     uint32_t imgCount = orig_dyld_image_count();
     for (uint32_t i = 0; i < imgCount; ++i) {
         const char *imgName = orig_dyld_get_image_name(i);
-        // Only rebind app bundle images (skip Apple /System and /usr system libraries)
         if (!imgName || strncmp(imgName, "/System/", 8) == 0 || strncmp(imgName, "/usr/", 5) == 0) {
             continue;
         }
@@ -781,7 +828,6 @@ static UIWindow *GetKeyWindow(void) {
 - (void)onFrame {
     uintptr_t activeCam = GetActiveCamera();
 
-    // Keep UIWindow completely clean during title screen, login, and lobby
     if (!activeCam) {
         [self detachUI];
         return;

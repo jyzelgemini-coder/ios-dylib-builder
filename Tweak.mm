@@ -1,13 +1,20 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <objc/runtime.h>
 #include <cmath>
 #include <vector>
 #include <set>
 #include <cfloat>
 #include <cstring>
+#include <cerrno>
+#include <dlfcn.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 
 // --- 1. Basic Math & Enemy Structures ---
 struct Vec2 { float x, y; };
@@ -22,7 +29,7 @@ struct Enemy {
     bool isAlive() const { return hp > 0.0f; }
 };
 
-// --- 2. Binary Offsets (client ARM64) ---
+// --- 2. Binary Offsets (client ARM64) & Aim Tuning ---
 static uintptr_t g_baseAddr = 0;
 
 constexpr uintptr_t OFFSET_WORLD_MGR       = 0x37819f0;
@@ -44,10 +51,302 @@ constexpr uintptr_t OFFSET_CAM_W2C_VTABLE  = 0x168;
 constexpr uintptr_t OFFSET_CAM_W2S_VTABLE  = 0x178;
 constexpr uintptr_t OFFSET_CAM_ROT         = 0x48;
 
+constexpr float kMaxFovPoints  = 95.0f;            // Screen-center lock radius (points)
+constexpr float kMaxAimDistSq  = 200.0f * 200.0f;  // Max target distance squared (200m)
+constexpr float kAimSmooth     = 0.22f;            // Per-frame angle smoothing factor
+
 typedef void (*EngineW2CFn)(void *camera, Vec3 *outCamPos, const Vec3 *inWorldPos);
 typedef void (*EngineW2SFn)(void *camera, const Vec3 *inWorldPos, Vec2 *outScreenPos);
 
-// --- 3. Crash-Safe Memory Helpers ---
+// --- 3. Multi-Image __DATA Rebinding & File-Scan Cloaking ---
+static char g_selfImagePath[1024] = { 0 };
+static const struct mach_header *g_selfHeader = nullptr;
+
+static uint32_t (*orig_dyld_image_count)(void) = nullptr;
+static const char *(*orig_dyld_get_image_name)(uint32_t) = nullptr;
+static const struct mach_header *(*orig_dyld_get_image_header)(uint32_t) = nullptr;
+static intptr_t (*orig_dyld_get_image_vmaddr_slide)(uint32_t) = nullptr;
+static void *(*orig_dlsym)(void *, const char *) = nullptr;
+static int (*orig_stat)(const char *, struct stat *) = nullptr;
+static int (*orig_lstat)(const char *, struct stat *) = nullptr;
+static int (*orig_access)(const char *, int) = nullptr;
+
+static bool IsHiddenPath(const char *path) {
+    if (!path) return false;
+    if (g_selfImagePath[0] != '\0' && strcmp(path, g_selfImagePath) == 0) return true;
+    return (strstr(path, "mycheat.dylib") != nullptr);
+}
+
+static bool IsHiddenImageIndex(uint32_t rawIndex) {
+    if (g_selfHeader && orig_dyld_get_image_header) {
+        if (orig_dyld_get_image_header(rawIndex) == g_selfHeader) return true;
+    }
+    if (orig_dyld_get_image_name) {
+        const char *name = orig_dyld_get_image_name(rawIndex);
+        if (IsHiddenPath(name)) return true;
+    }
+    return false;
+}
+
+static uint32_t MapVisibleToRawIndex(uint32_t visibleIndex, bool &found) {
+    found = false;
+    if (!orig_dyld_image_count) return visibleIndex;
+    uint32_t total = orig_dyld_image_count();
+    uint32_t curVisible = 0;
+    for (uint32_t i = 0; i < total; ++i) {
+        if (IsHiddenImageIndex(i)) continue;
+        if (curVisible == visibleIndex) {
+            found = true;
+            return i;
+        }
+        ++curVisible;
+    }
+    return visibleIndex;
+}
+
+static uint32_t hooked_dyld_image_count(void) {
+    if (!orig_dyld_image_count) return 0;
+    uint32_t total = orig_dyld_image_count();
+    uint32_t visible = 0;
+    for (uint32_t i = 0; i < total; ++i) {
+        if (!IsHiddenImageIndex(i)) ++visible;
+    }
+    return visible;
+}
+
+static const char *hooked_dyld_get_image_name(uint32_t index) {
+    if (!orig_dyld_get_image_name) return nullptr;
+    bool found = false;
+    uint32_t rawIdx = MapVisibleToRawIndex(index, found);
+    return found ? orig_dyld_get_image_name(rawIdx) : nullptr;
+}
+
+static const struct mach_header *hooked_dyld_get_image_header(uint32_t index) {
+    if (!orig_dyld_get_image_header) return nullptr;
+    bool found = false;
+    uint32_t rawIdx = MapVisibleToRawIndex(index, found);
+    return found ? orig_dyld_get_image_header(rawIdx) : nullptr;
+}
+
+static intptr_t hooked_dyld_get_image_vmaddr_slide(uint32_t index) {
+    if (!orig_dyld_get_image_vmaddr_slide) return 0;
+    bool found = false;
+    uint32_t rawIdx = MapVisibleToRawIndex(index, found);
+    return found ? orig_dyld_get_image_vmaddr_slide(rawIdx) : 0;
+}
+
+static int hooked_stat(const char *path, struct stat *buf) {
+    if (IsHiddenPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_stat ? orig_stat(path, buf) : stat(path, buf);
+}
+
+static int hooked_lstat(const char *path, struct stat *buf) {
+    if (IsHiddenPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_lstat ? orig_lstat(path, buf) : lstat(path, buf);
+}
+
+static int hooked_access(const char *path, int mode) {
+    if (IsHiddenPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_access ? orig_access(path, mode) : access(path, mode);
+}
+
+static void *hooked_dlsym(void *handle, const char *symbol) {
+    if (symbol) {
+        if (strcmp(symbol, "_dyld_image_count") == 0)            return (void *)hooked_dyld_image_count;
+        if (strcmp(symbol, "_dyld_get_image_name") == 0)         return (void *)hooked_dyld_get_image_name;
+        if (strcmp(symbol, "_dyld_get_image_header") == 0)       return (void *)hooked_dyld_get_image_header;
+        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) return (void *)hooked_dyld_get_image_vmaddr_slide;
+        if (strcmp(symbol, "stat") == 0)                         return (void *)hooked_stat;
+        if (strcmp(symbol, "lstat") == 0)                        return (void *)hooked_lstat;
+        if (strcmp(symbol, "access") == 0)                       return (void *)hooked_access;
+    }
+    return orig_dlsym ? orig_dlsym(handle, symbol) : dlsym(handle, symbol);
+}
+
+struct SymbolBinding {
+    const char *name;
+    void *replacement;
+    void **original;
+};
+
+static void RebindImageSymbols(const struct mach_header_64 *header,
+                               intptr_t slide,
+                               const SymbolBinding *bindings,
+                               size_t bindingCount) {
+    if (!header || header->magic != MH_MAGIC_64) return;
+    if ((const struct mach_header *)header == g_selfHeader) return;
+
+    const struct symtab_command *symtab = nullptr;
+    const struct dysymtab_command *dysymtab = nullptr;
+    const struct segment_command_64 *linkedit = nullptr;
+    std::vector<const struct segment_command_64 *> dataSegs;
+
+    uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < header->ncmds; ++i) {
+        const struct load_command *lc = (const struct load_command *)cur;
+        if (lc->cmd == LC_SYMTAB) {
+            symtab = (const struct symtab_command *)lc;
+        } else if (lc->cmd == LC_DYSYMTAB) {
+            dysymtab = (const struct dysymtab_command *)lc;
+        } else if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) {
+                linkedit = seg;
+            } else if (strcmp(seg->segname, "__DATA") == 0 || strcmp(seg->segname, "__DATA_CONST") == 0) {
+                dataSegs.push_back(seg);
+            }
+        }
+        cur += lc->cmdsize;
+    }
+    if (!symtab || !dysymtab || !linkedit) return;
+
+    uintptr_t linkeditBase = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+    const struct nlist_64 *syms = (const struct nlist_64 *)(linkeditBase + symtab->symoff);
+    const char *strs = (const char *)(linkeditBase + symtab->stroff);
+    const uint32_t *indirectSyms = (const uint32_t *)(linkeditBase + dysymtab->indirectsymoff);
+
+    for (const struct segment_command_64 *seg : dataSegs) {
+        const struct section_64 *sects = (const struct section_64 *)((uintptr_t)seg + sizeof(struct segment_command_64));
+        for (uint32_t s = 0; s < seg->nsects; ++s) {
+            uint32_t type = sects[s].flags & SECTION_TYPE;
+            if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) continue;
+
+            uint32_t count = (uint32_t)(sects[s].size / sizeof(void *));
+            void **ptrs = (void **)((uintptr_t)slide + sects[s].addr);
+
+            for (uint32_t j = 0; j < count; ++j) {
+                uint32_t indirectIdx = sects[s].reserved1 + j;
+                if (indirectIdx >= dysymtab->nindirectsyms) continue;
+
+                uint32_t symIdx = indirectSyms[indirectIdx];
+                if ((symIdx & (INDIRECT_SYMBOL_ABS | INDIRECT_SYMBOL_LOCAL)) != 0) continue;
+                if (symIdx >= symtab->nsyms) continue;
+
+                uint32_t strx = syms[symIdx].n_un.n_strx;
+                if (strx >= symtab->strsize) continue;
+
+                const char *symName = strs + strx;
+                for (size_t b = 0; b < bindingCount; ++b) {
+                    if (strcmp(symName, bindings[b].name) == 0 && ptrs[j] != bindings[b].replacement) {
+                        kern_return_t kr = vm_protect(
+                            mach_task_self(),
+                            (vm_address_t)&ptrs[j],
+                            sizeof(void *),
+                            FALSE,
+                            VM_PROT_READ | VM_PROT_WRITE
+                        );
+                        if (kr != KERN_SUCCESS) {
+                            kr = vm_protect(
+                                mach_task_self(),
+                                (vm_address_t)&ptrs[j],
+                                sizeof(void *),
+                                FALSE,
+                                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY
+                            );
+                        }
+                        if (kr == KERN_SUCCESS) {
+                            if (bindings[b].original && !*(bindings[b].original)) {
+                                *(bindings[b].original) = ptrs[j];
+                            }
+                            ptrs[j] = bindings[b].replacement;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Swizzle NSFileManager methods so bundle directory scans skip mycheat.dylib
+static BOOL (*orig_fileExistsAtPath)(id, SEL, NSString *) = nullptr;
+static NSArray<NSString *> *(*orig_contentsOfDir)(id, SEL, NSString *, NSError **) = nullptr;
+
+static BOOL swizzled_fileExistsAtPath(id self, SEL _cmd, NSString *path) {
+    if (path && [path rangeOfString:@"mycheat.dylib"].location != NSNotFound) {
+        return NO;
+    }
+    return orig_fileExistsAtPath ? orig_fileExistsAtPath(self, _cmd, path) : NO;
+}
+
+static NSArray<NSString *> *swizzled_contentsOfDir(id self, SEL _cmd, NSString *path, NSError **error) {
+    NSArray<NSString *> *items = orig_contentsOfDir ? orig_contentsOfDir(self, _cmd, path, error) : nil;
+    if (!items) return nil;
+    NSMutableArray<NSString *> *filtered = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSString *item in items) {
+        if ([item rangeOfString:@"mycheat.dylib"].location == NSNotFound) {
+            [filtered addObject:item];
+        }
+    }
+    return filtered;
+}
+
+static void InstallAntiDetection(void) {
+    orig_dyld_image_count = &_dyld_image_count;
+    orig_dyld_get_image_name = &_dyld_get_image_name;
+    orig_dyld_get_image_header = &_dyld_get_image_header;
+    orig_dyld_get_image_vmaddr_slide = &_dyld_get_image_vmaddr_slide;
+    orig_dlsym = &dlsym;
+    orig_stat = &stat;
+    orig_lstat = &lstat;
+    orig_access = &access;
+
+    Dl_info info;
+    if (dladdr((void *)&InstallAntiDetection, &info) != 0) {
+        g_selfHeader = (const struct mach_header *)info.dli_fbase;
+        if (info.dli_fname) {
+            strncpy(g_selfImagePath, info.dli_fname, sizeof(g_selfImagePath) - 1);
+            g_selfImagePath[sizeof(g_selfImagePath) - 1] = '\0';
+        }
+    }
+
+    SymbolBinding bindings[] = {
+        { "__dyld_image_count",            (void *)hooked_dyld_image_count,            (void **)&orig_dyld_image_count },
+        { "__dyld_get_image_name",         (void *)hooked_dyld_get_image_name,         (void **)&orig_dyld_get_image_name },
+        { "__dyld_get_image_header",       (void *)hooked_dyld_get_image_header,       (void **)&orig_dyld_get_image_header },
+        { "__dyld_get_image_vmaddr_slide", (void *)hooked_dyld_get_image_vmaddr_slide, (void **)&orig_dyld_get_image_vmaddr_slide },
+        { "_dlsym",                        (void *)hooked_dlsym,                        (void **)&orig_dlsym },
+        { "_stat",                         (void *)hooked_stat,                         (void **)&orig_stat },
+        { "_lstat",                        (void *)hooked_lstat,                        (void **)&orig_lstat },
+        { "_access",                       (void *)hooked_access,                       (void **)&orig_access }
+    };
+    const size_t bindingCount = sizeof(bindings) / sizeof(bindings[0]);
+
+    uint32_t imgCount = orig_dyld_image_count();
+    for (uint32_t i = 0; i < imgCount; ++i) {
+        const char *imgName = orig_dyld_get_image_name(i);
+        // Only rebind app bundle images (skip Apple /System and /usr system libraries)
+        if (!imgName || strncmp(imgName, "/System/", 8) == 0 || strncmp(imgName, "/usr/", 5) == 0) {
+            continue;
+        }
+        const struct mach_header_64 *hdr = (const struct mach_header_64 *)orig_dyld_get_image_header(i);
+        intptr_t slide = orig_dyld_get_image_vmaddr_slide(i);
+        RebindImageSymbols(hdr, slide, bindings, bindingCount);
+    }
+
+    Class fmClass = [NSFileManager class];
+    Method mExists = class_getInstanceMethod(fmClass, @selector(fileExistsAtPath:));
+    if (mExists) {
+        orig_fileExistsAtPath = (BOOL (*)(id, SEL, NSString *))method_getImplementation(mExists);
+        method_setImplementation(mExists, (IMP)swizzled_fileExistsAtPath);
+    }
+    Method mDir = class_getInstanceMethod(fmClass, @selector(contentsOfDirectoryAtPath:error:));
+    if (mDir) {
+        orig_contentsOfDir = (NSArray<NSString *> *(*)(id, SEL, NSString *, NSError **))method_getImplementation(mDir);
+        method_setImplementation(mDir, (IMP)swizzled_contentsOfDir);
+    }
+}
+
+// --- 4. Crash-Safe Memory Helpers ---
 template <typename T>
 bool SafeRead(uintptr_t addr, T &out) {
     if (addr < 0x10000ULL) return false;
@@ -87,7 +386,7 @@ bool IsValidBinaryVtable(uintptr_t vtable) {
             (vtable & 0x7ULL) == 0);
 }
 
-// --- 4. Native Camera World-to-Screen Projection ---
+// --- 5. Native Camera World-to-Screen Projection ---
 uintptr_t GetActiveCamera() {
     if (!g_baseAddr) return 0;
     uintptr_t camMgr = SafeReadPtr(g_baseAddr + OFFSET_CAMERA_MGR);
@@ -132,7 +431,7 @@ bool EngineWorldToScreen(uintptr_t activeCam, const Vec3 &world, float screenW, 
             out.y >= -50.0f && out.y <= screenH + 50.0f);
 }
 
-// --- 5. Aim Angle Calculation (Degrees) ---
+// --- 6. Smoothed Aim Angle Calculation ---
 Vec2 CalcAimAnglesDeg(const Vec3 &eyePos, const Vec3 &targetPos) {
     float dx = targetPos.x - eyePos.x;
     float dy = targetPos.y - eyePos.y;
@@ -144,7 +443,18 @@ Vec2 CalcAimAnglesDeg(const Vec3 &eyePos, const Vec3 &targetPos) {
     return { pitch, yaw };
 }
 
-// --- 6. Local Player & Entity Map Reader ---
+static float NormalizeAngleDeg(float angle) {
+    while (angle > 180.0f) angle -= 360.0f;
+    while (angle < -180.0f) angle += 360.0f;
+    return angle;
+}
+
+static float SmoothAngleDeg(float currentDeg, float targetDeg, float factor) {
+    float delta = NormalizeAngleDeg(targetDeg - currentDeg);
+    return NormalizeAngleDeg(currentDeg + delta * factor);
+}
+
+// --- 7. Local Player & Entity Map Reader ---
 uintptr_t GetLocalEntity() {
     if (!g_baseAddr) return 0;
     uintptr_t worldMgr = SafeReadPtr(g_baseAddr + OFFSET_WORLD_MGR);
@@ -280,7 +590,7 @@ std::vector<Enemy> ReadEnemies(Vec3 &outLocalEyePos, bool &hasLocalEye) {
     return list;
 }
 
-void WriteCameraAngles(const Vec2 &anglesDeg) {
+void WriteCameraAngles(const Vec2 &targetAnglesDeg) {
     if (!g_baseAddr) return;
     uintptr_t camRoot = SafeReadPtr(g_baseAddr + OFFSET_PLAYER_CAM);
     if (!camRoot) return;
@@ -293,16 +603,26 @@ void WriteCameraAngles(const Vec2 &anglesDeg) {
     if (!std::isfinite(current.x) || !std::isfinite(current.y)) return;
 
     constexpr float kDegToRad = (float)M_PI / 180.0f;
+    constexpr float kRadToDeg = 180.0f / (float)M_PI;
     bool isRadians = (fabsf(current.x) <= 6.5f && fabsf(current.y) <= 6.5f);
 
+    float curPitchDeg = isRadians ? (current.x * kRadToDeg) : current.x;
+    float curYawDeg   = isRadians ? (current.y * kRadToDeg) : current.y;
+
+    float nextPitchDeg = SmoothAngleDeg(curPitchDeg, targetAnglesDeg.x, kAimSmooth);
+    float nextYawDeg   = SmoothAngleDeg(curYawDeg,   targetAnglesDeg.y, kAimSmooth);
+
+    if (nextPitchDeg > 85.0f)  nextPitchDeg = 85.0f;
+    if (nextPitchDeg < -85.0f) nextPitchDeg = -85.0f;
+
     Vec2 outAngles = isRadians
-        ? Vec2{ anglesDeg.x * kDegToRad, anglesDeg.y * kDegToRad }
-        : anglesDeg;
+        ? Vec2{ nextPitchDeg * kDegToRad, nextYawDeg * kDegToRad }
+        : Vec2{ nextPitchDeg, nextYawDeg };
 
     SafeWrite<Vec2>(camCtrl + OFFSET_CAM_ROT, outAngles);
 }
 
-// --- 7. Active iOS Window Helper ---
+// --- 8. Active iOS Window Helper ---
 static UIWindow *GetKeyWindow(void) {
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -324,7 +644,7 @@ static UIWindow *GetKeyWindow(void) {
 #pragma clang diagnostic pop
 }
 
-// --- 8. Overlay, Under-Map Toggle Buttons & Frame Loop ---
+// --- 9. Login-Stealth Overlay (Only Attaches Inside Active Match) ---
 @interface ModOverlay : NSObject
 @property (nonatomic, strong) CAShapeLayer *espLayer;
 @property (nonatomic, strong) UIView *menuContainer;
@@ -332,11 +652,10 @@ static UIWindow *GetKeyWindow(void) {
 @property (nonatomic, strong) UIButton *enemyLocButton;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) CADisplayLink *displayLink;
-@property (nonatomic, strong) NSTimer *attachTimer;
 @property (nonatomic, assign) uintptr_t lockedTargetAddr;
 @property (nonatomic, assign) BOOL aimLockEnabled;
 @property (nonatomic, assign) BOOL enemyLocEnabled;
-@property (nonatomic, assign) BOOL isAttached;
+@property (nonatomic, assign) BOOL uiBuilt;
 @end
 
 @implementation ModOverlay
@@ -350,40 +669,24 @@ static UIWindow *GetKeyWindow(void) {
 
 - (void)start {
     g_baseAddr = (uintptr_t)_dyld_get_image_header(0);
-    self.aimLockEnabled = YES;
+    self.aimLockEnabled = NO;
     self.enemyLocEnabled = YES;
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        self.attachTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                            target:self
-                                                          selector:@selector(tryAttachToWindow)
-                                                          userInfo:nil
-                                                           repeats:YES];
+        self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
+        [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     });
 }
 
-- (void)tryAttachToWindow {
-    if (self.isAttached) {
-        [self.attachTimer invalidate];
-        self.attachTimer = nil;
-        return;
-    }
-
-    UIWindow *window = GetKeyWindow();
-    if (!window || window.bounds.size.width <= 0 || window.bounds.size.height <= 0) {
-        return;
-    }
-
-    self.isAttached = YES;
-    [self.attachTimer invalidate];
-    self.attachTimer = nil;
+- (void)buildUIWithBounds:(CGRect)bounds {
+    if (self.uiBuilt) return;
+    self.uiBuilt = YES;
 
     self.espLayer = [CAShapeLayer layer];
-    self.espLayer.frame = window.bounds;
+    self.espLayer.frame = bounds;
     self.espLayer.strokeColor = [UIColor redColor].CGColor;
     self.espLayer.fillColor = [UIColor clearColor].CGColor;
     self.espLayer.lineWidth = 1.5;
-    [window.layer addSublayer:self.espLayer];
 
     self.menuContainer = [[UIView alloc] initWithFrame:CGRectMake(12, 125, 118, 70)];
     self.menuContainer.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.68];
@@ -412,14 +715,21 @@ static UIWindow *GetKeyWindow(void) {
     self.statusLabel.font = [UIFont boldSystemFontOfSize:9];
     self.statusLabel.textAlignment = NSTextAlignmentCenter;
     self.statusLabel.textColor = [UIColor colorWithRed:0.4 green:1.0 blue:0.4 alpha:1.0];
-    self.statusLabel.text = @"CAM:-- | ENT:0";
+    self.statusLabel.text = @"CAM:ON | ENT:0";
     [self.menuContainer addSubview:self.statusLabel];
 
     [self refreshButtonStyles];
-    [window addSubview:self.menuContainer];
+}
 
-    self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
-    [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+- (void)detachUI {
+    if (!self.uiBuilt) return;
+    if (self.espLayer) {
+        self.espLayer.path = nil;
+        [self.espLayer removeFromSuperlayer];
+    }
+    if (self.menuContainer && self.menuContainer.superview) {
+        [self.menuContainer removeFromSuperview];
+    }
 }
 
 - (void)refreshButtonStyles {
@@ -454,7 +764,7 @@ static UIWindow *GetKeyWindow(void) {
 
 - (void)toggleEnemyLoc {
     self.enemyLocEnabled = !self.enemyLocEnabled;
-    if (!self.enemyLocEnabled) {
+    if (!self.enemyLocEnabled && self.espLayer) {
         self.espLayer.path = nil;
     }
     [self refreshButtonStyles];
@@ -469,33 +779,42 @@ static UIWindow *GetKeyWindow(void) {
 }
 
 - (void)onFrame {
-    UIWindow *window = GetKeyWindow();
-    if (window) {
-        CGRect bounds = window.bounds;
-        CGRect frame = self.espLayer.frame;
-        if (frame.origin.x != bounds.origin.x || frame.origin.y != bounds.origin.y ||
-            frame.size.width != bounds.size.width || frame.size.height != bounds.size.height) {
-            self.espLayer.frame = bounds;
-        }
-        if (self.espLayer.superlayer != window.layer) {
-            [window.layer addSublayer:self.espLayer];
-        }
-        if (self.menuContainer.superview != window) {
-            [window addSubview:self.menuContainer];
-        }
-        [window bringSubviewToFront:self.menuContainer];
+    uintptr_t activeCam = GetActiveCamera();
+
+    // Keep UIWindow completely clean during title screen, login, and lobby
+    if (!activeCam) {
+        [self detachUI];
+        return;
     }
 
-    uintptr_t activeCam = GetActiveCamera();
+    UIWindow *window = GetKeyWindow();
+    if (!window || window.bounds.size.width <= 0 || window.bounds.size.height <= 0) {
+        return;
+    }
+
+    [self buildUIWithBounds:window.bounds];
+
+    CGRect bounds = window.bounds;
+    CGRect frame = self.espLayer.frame;
+    if (frame.origin.x != bounds.origin.x || frame.origin.y != bounds.origin.y ||
+        frame.size.width != bounds.size.width || frame.size.height != bounds.size.height) {
+        self.espLayer.frame = bounds;
+    }
+    if (self.espLayer.superlayer != window.layer) {
+        [window.layer addSublayer:self.espLayer];
+    }
+    if (self.menuContainer.superview != window) {
+        [window addSubview:self.menuContainer];
+    }
+    [window bringSubviewToFront:self.menuContainer];
+
     Vec3 localEyePos = { 0.0f, 0.0f, 0.0f };
     bool hasLocalEye = false;
     std::vector<Enemy> enemies = ReadEnemies(localEyePos, hasLocalEye);
 
-    self.statusLabel.text = [NSString stringWithFormat:@"CAM:%s | ENT:%lu",
-                             activeCam ? "ON" : "OFF",
-                             (unsigned long)enemies.size()];
+    self.statusLabel.text = [NSString stringWithFormat:@"CAM:ON | ENT:%lu", (unsigned long)enemies.size()];
 
-    if (!activeCam || (!self.enemyLocEnabled && !self.aimLockEnabled)) {
+    if (!self.enemyLocEnabled && !self.aimLockEnabled) {
         self.espLayer.path = nil;
         return;
     }
@@ -518,16 +837,23 @@ static UIWindow *GetKeyWindow(void) {
                 [linesPath addLineToPoint:CGPointMake(screenPos.x, screenPos.y)];
             }
 
-            if (self.aimLockEnabled) {
-                if (e.address == self.lockedTargetAddr) {
+            if (self.aimLockEnabled && hasLocalEye) {
+                float dx3 = e.headPos.x - localEyePos.x;
+                float dy3 = e.headPos.y - localEyePos.y;
+                float dz3 = e.headPos.z - localEyePos.z;
+                float dist3DSq = dx3 * dx3 + dy3 * dy3 + dz3 * dz3;
+                if (dist3DSq > kMaxAimDistSq) continue;
+
+                float dx2 = screenPos.x - screenCenter.x;
+                float dy2 = screenPos.y - screenCenter.y;
+                float dist2D = sqrtf(dx2 * dx2 + dy2 * dy2);
+
+                if (e.address == self.lockedTargetAddr && dist2D <= kMaxFovPoints * 1.35f) {
                     lockedEnemy = &e;
                 }
 
-                float dx = screenPos.x - screenCenter.x;
-                float dy = screenPos.y - screenCenter.y;
-                float dist = sqrtf(dx * dx + dy * dy);
-                if (dist < bestDist2D) {
-                    bestDist2D = dist;
+                if (dist2D <= kMaxFovPoints && dist2D < bestDist2D) {
+                    bestDist2D = dist2D;
                     closestEnemy = &e;
                 }
             }
@@ -552,5 +878,6 @@ static UIWindow *GetKeyWindow(void) {
 
 __attribute__((constructor))
 static void InitMod() {
+    InstallAntiDetection();
     [[ModOverlay shared] start];
 }

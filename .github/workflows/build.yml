@@ -19,7 +19,7 @@ jobs:
             -miphoneos-version-min=13.0 \
             -std=c++17 \
             -fobjc-arc \
-            -install_name @rpath/mycheat.dylib \
+            -install_name @executable_path/mycheat.dylib \
             -framework UIKit \
             -framework Foundation \
             -framework QuartzCore \

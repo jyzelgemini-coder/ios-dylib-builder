@@ -705,26 +705,30 @@ void WriteCameraAngles(const Vec2 &targetAnglesDeg) {
     SafeWrite<Vec2>(camCtrl + OFFSET_CAM_ROT, outAngles);
 }
 
-// --- 9. Active iOS Window & Top ViewController Helpers ---
+// --- 9. Active iOS Window (UIScene + Legacy UIWindow Fallback) ---
 static UIWindow *GetKeyWindow(void) {
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-            if (scene.activationState == UISceneActivationStateForegroundActive &&
-                [scene isKindOfClass:[UIWindowScene class]]) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
                 UIWindowScene *windowScene = (UIWindowScene *)scene;
                 for (UIWindow *window in windowScene.windows) {
-                    if (window.isKeyWindow) return window;
+                    if (window.isKeyWindow && !window.hidden) return window;
                 }
-                if (windowScene.windows.count > 0) {
-                    return windowScene.windows.firstObject;
+                for (UIWindow *window in windowScene.windows) {
+                    if (!window.hidden && window.bounds.size.width > 0) return window;
                 }
             }
         }
     }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return UIApplication.sharedApplication.keyWindow;
+    UIWindow *keyWin = UIApplication.sharedApplication.keyWindow;
+    if (keyWin && !keyWin.hidden) return keyWin;
+    for (UIWindow *win in UIApplication.sharedApplication.windows) {
+        if (!win.hidden && win.bounds.size.width > 0) return win;
+    }
 #pragma clang diagnostic pop
+    return nil;
 }
 
 static UIViewController *TopMostViewController(UIWindow *window) {

@@ -77,10 +77,11 @@ static NSTimeInterval DurationForAccessKey(NSString *rawKey) {
     return 0;
 }
 
-// --- 4. Clean Binary Shadow, Keychain Reset & Multi-Layer Anti-Detection ---
-static char g_selfImagePath[1024]       = { 0 };
-static char g_mainExecPath[1024]        = { 0 };
-static char g_cleanExecShadowPath[1024] = { 0 };
+// --- 4. In-Memory Mach-O Header Erasure, Clean Disk Shadow & Syscall Cloaking ---
+static char g_selfImagePath[1024]          = { 0 };
+static char g_mainExecPath[1024]           = { 0 };
+static char g_cleanExecShadowPath[1024]    = { 0 };
+static char g_cleanCodeResShadowPath[1024] = { 0 };
 static const struct mach_header *g_selfHeader = nullptr;
 
 static uint32_t (*orig_dyld_image_count)(void) = nullptr;
@@ -95,13 +96,15 @@ static int (*orig_open)(const char *, int, ...) = nullptr;
 static FILE *(*orig_fopen)(const char *, const char *) = nullptr;
 static struct dirent *(*orig_readdir)(DIR *) = nullptr;
 static int (*orig_readdir_r)(DIR *, struct dirent *, struct dirent **) = nullptr;
+static ssize_t (*orig_getdirentries64)(int, void *, size_t, off_t *) = nullptr;
 static int (*orig_csops)(pid_t, unsigned int, void *, size_t) = nullptr;
 
+extern "C" ssize_t __getdirentries64(int fd, void *buf, size_t nbytes, off_t *basep);
 extern "C" int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 static void ResetAppKeychainOnce(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if ([defaults boolForKey:@"kModKeychainClearedV4"]) return;
+    if ([defaults boolForKey:@"kModKeychainClearedV5"]) return;
 
     typedef OSStatus (*SecItemDeleteFn)(CFDictionaryRef query);
     SecItemDeleteFn pSecItemDelete = (SecItemDeleteFn)dlsym(RTLD_DEFAULT, "SecItemDelete");
@@ -125,8 +128,63 @@ static void ResetAppKeychainOnce(void) {
         }
     }
 
-    [defaults setBool:YES forKey:@"kModKeychainClearedV4"];
+    [defaults setBool:YES forKey:@"kModKeychainClearedV5"];
     [defaults synchronize];
+}
+
+// Strip mycheat.dylib LC_LOAD_DYLIB from the LIVE Mach-O header in RAM after dyld finishes mapping
+static void EraseSelfFromLiveMachOHeader(void) {
+    struct mach_header_64 *hdr = (struct mach_header_64 *)_dyld_get_image_header(0);
+    if (!hdr || hdr->magic != MH_MAGIC_64) return;
+
+    uint32_t cmdsStart = sizeof(struct mach_header_64);
+    uint32_t cmdsEnd   = cmdsStart + hdr->sizeofcmds;
+    size_t protectSize = (size_t)cmdsEnd;
+
+    kern_return_t kr = vm_protect(
+        mach_task_self(),
+        (vm_address_t)hdr,
+        protectSize,
+        FALSE,
+        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY
+    );
+    if (kr != KERN_SUCCESS) return;
+
+    uint8_t *base = (uint8_t *)hdr;
+    uint32_t offset = cmdsStart;
+    for (uint32_t i = 0; i < hdr->ncmds; ++i) {
+        if (offset + sizeof(struct load_command) > cmdsEnd) break;
+        struct load_command *lc = (struct load_command *)(base + offset);
+        if (lc->cmdsize == 0 || offset + lc->cmdsize > cmdsEnd) break;
+
+        if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB) {
+            struct dylib_command *dlc = (struct dylib_command *)lc;
+            uint32_t strOff = dlc->dylib.name.offset;
+            if (strOff < lc->cmdsize) {
+                const char *name = (const char *)(base + offset + strOff);
+                if (strstr(name, "mycheat.dylib") != nullptr) {
+                    uint32_t removedSize = lc->cmdsize;
+                    uint32_t tailBytes   = cmdsEnd - (offset + removedSize);
+                    if (tailBytes > 0) {
+                        memmove(base + offset, base + offset + removedSize, tailBytes);
+                    }
+                    memset(base + cmdsEnd - removedSize, 0, removedSize);
+                    hdr->ncmds -= 1;
+                    hdr->sizeofcmds -= removedSize;
+                    break;
+                }
+            }
+        }
+        offset += lc->cmdsize;
+    }
+
+    vm_protect(
+        mach_task_self(),
+        (vm_address_t)hdr,
+        protectSize,
+        FALSE,
+        VM_PROT_READ | VM_PROT_EXECUTE
+    );
 }
 
 // Reconstructs the exact original Mach-O binary on disk without our injected LC_LOAD_DYLIB
@@ -218,12 +276,46 @@ static void BuildCleanExecutableShadow(void) {
     }
 }
 
+// Strip mycheat.dylib entry from _CodeSignature/CodeResources shadow copy
+static void BuildCleanCodeResourcesShadow(void) {
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+    if (!bundlePath) return;
+    NSString *codeResPath = [bundlePath stringByAppendingPathComponent:@"_CodeSignature/CodeResources"];
+    NSMutableDictionary *plist = [NSMutableDictionary dictionaryWithContentsOfFile:codeResPath];
+    if (!plist) return;
+
+    BOOL modified = NO;
+    NSMutableDictionary *files = [plist[@"files"] mutableCopy];
+    if (files && files[@"mycheat.dylib"]) {
+        [files removeObjectForKey:@"mycheat.dylib"];
+        plist[@"files"] = files;
+        modified = YES;
+    }
+    NSMutableDictionary *files2 = [plist[@"files2"] mutableCopy];
+    if (files2 && files2[@"mycheat.dylib"]) {
+        [files2 removeObjectForKey:@"mycheat.dylib"];
+        plist[@"files2"] = files2;
+        modified = YES;
+    }
+    if (!modified) return;
+
+    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@".com.apple.dyld.coderes.clean"];
+    if ([plist writeToFile:tmpPath atomically:YES]) {
+        const char *cTmp = [tmpPath UTF8String];
+        if (cTmp) {
+            strncpy(g_cleanCodeResShadowPath, cTmp, sizeof(g_cleanCodeResShadowPath) - 1);
+            g_cleanCodeResShadowPath[sizeof(g_cleanCodeResShadowPath) - 1] = '\0';
+        }
+    }
+}
+
 static bool IsHiddenPath(const char *path) {
     if (!path) return false;
     if (g_selfImagePath[0] != '\0' && strcmp(path, g_selfImagePath) == 0) return true;
     if (g_cleanExecShadowPath[0] != '\0' && strcmp(path, g_cleanExecShadowPath) == 0) return true;
+    if (g_cleanCodeResShadowPath[0] != '\0' && strcmp(path, g_cleanCodeResShadowPath) == 0) return true;
     return (strstr(path, "mycheat.dylib") != nullptr ||
-            strstr(path, ".com.apple.dyld.client.clean") != nullptr);
+            strstr(path, ".com.apple.dyld.") != nullptr);
 }
 
 static bool IsMainExecutablePath(const char *path) {
@@ -231,6 +323,12 @@ static bool IsMainExecutablePath(const char *path) {
     if (strcmp(path, g_mainExecPath) == 0) return true;
     size_t len = strlen(path);
     return (len >= 7 && strcmp(path + len - 7, "/client") == 0);
+}
+
+static bool IsCodeResourcesPath(const char *path) {
+    if (!path || g_cleanCodeResShadowPath[0] == '\0') return false;
+    size_t len = strlen(path);
+    return (len >= 14 && strcmp(path + len - 14, "/CodeResources") == 0);
 }
 
 static bool IsHiddenImageIndex(uint32_t rawIndex) {
@@ -299,6 +397,9 @@ static int hooked_stat(const char *path, struct stat *buf) {
     if (IsMainExecutablePath(path)) {
         return orig_stat ? orig_stat(g_cleanExecShadowPath, buf) : stat(g_cleanExecShadowPath, buf);
     }
+    if (IsCodeResourcesPath(path)) {
+        return orig_stat ? orig_stat(g_cleanCodeResShadowPath, buf) : stat(g_cleanCodeResShadowPath, buf);
+    }
     return orig_stat ? orig_stat(path, buf) : stat(path, buf);
 }
 
@@ -309,6 +410,9 @@ static int hooked_lstat(const char *path, struct stat *buf) {
     }
     if (IsMainExecutablePath(path)) {
         return orig_lstat ? orig_lstat(g_cleanExecShadowPath, buf) : lstat(g_cleanExecShadowPath, buf);
+    }
+    if (IsCodeResourcesPath(path)) {
+        return orig_lstat ? orig_lstat(g_cleanCodeResShadowPath, buf) : lstat(g_cleanCodeResShadowPath, buf);
     }
     return orig_lstat ? orig_lstat(path, buf) : lstat(path, buf);
 }
@@ -334,8 +438,12 @@ static int hooked_open(const char *path, int oflag, ...) {
         return -1;
     }
     const char *targetPath = path;
-    if ((oflag & O_ACCMODE) == O_RDONLY && IsMainExecutablePath(path)) {
-        targetPath = g_cleanExecShadowPath;
+    if ((oflag & O_ACCMODE) == O_RDONLY) {
+        if (IsMainExecutablePath(path)) {
+            targetPath = g_cleanExecShadowPath;
+        } else if (IsCodeResourcesPath(path)) {
+            targetPath = g_cleanCodeResShadowPath;
+        }
     }
     if (orig_open) {
         return (oflag & O_CREAT) ? orig_open(targetPath, oflag, mode) : orig_open(targetPath, oflag);
@@ -349,8 +457,12 @@ static FILE *hooked_fopen(const char *path, const char *mode) {
         return nullptr;
     }
     const char *targetPath = path;
-    if (mode && strchr(mode, 'r') != nullptr && IsMainExecutablePath(path)) {
-        targetPath = g_cleanExecShadowPath;
+    if (mode && strchr(mode, 'r') != nullptr) {
+        if (IsMainExecutablePath(path)) {
+            targetPath = g_cleanExecShadowPath;
+        } else if (IsCodeResourcesPath(path)) {
+            targetPath = g_cleanCodeResShadowPath;
+        }
     }
     return orig_fopen ? orig_fopen(targetPath, mode) : fopen(targetPath, mode);
 }
@@ -360,7 +472,7 @@ static struct dirent *hooked_readdir(DIR *dirp) {
     struct dirent *entry = nullptr;
     while ((entry = fn(dirp)) != nullptr) {
         if (strstr(entry->d_name, "mycheat.dylib") != nullptr ||
-            strstr(entry->d_name, ".com.apple.dyld.client.clean") != nullptr) {
+            strstr(entry->d_name, ".com.apple.dyld.") != nullptr) {
             continue;
         }
         return entry;
@@ -376,7 +488,7 @@ static int hooked_readdir_r(DIR *dirp, struct dirent *entry, struct dirent **res
     int ret = 0;
     while ((ret = fn(dirp, entry, result)) == 0 && result && *result != nullptr) {
         if (strstr((*result)->d_name, "mycheat.dylib") != nullptr ||
-            strstr((*result)->d_name, ".com.apple.dyld.client.clean") != nullptr) {
+            strstr((*result)->d_name, ".com.apple.dyld.") != nullptr) {
             continue;
         }
         return 0;
@@ -384,12 +496,39 @@ static int hooked_readdir_r(DIR *dirp, struct dirent *entry, struct dirent **res
     return ret;
 }
 
+// Filters mycheat.dylib out of low-level iOS directory scans (used by NSFileManager & POSIX)
+static ssize_t hooked_getdirentries64(int fd, void *buf, size_t nbytes, off_t *basep) {
+    ssize_t (*fn)(int, void *, size_t, off_t *) = orig_getdirentries64 ? orig_getdirentries64 : &__getdirentries64;
+    ssize_t bytesRead = fn(fd, buf, nbytes, basep);
+    if (bytesRead <= 0 || !buf) return bytesRead;
+
+    uint8_t *ptr = (uint8_t *)buf;
+    ssize_t offset = 0;
+    while (offset + (ssize_t)offsetof(struct dirent, d_name) < bytesRead) {
+        struct dirent *d = (struct dirent *)(ptr + offset);
+        uint16_t reclen = d->d_reclen;
+        if (reclen == 0 || offset + reclen > bytesRead) break;
+
+        if (strstr(d->d_name, "mycheat.dylib") != nullptr ||
+            strstr(d->d_name, ".com.apple.dyld.") != nullptr) {
+            ssize_t remaining = bytesRead - (offset + reclen);
+            if (remaining > 0) {
+                memmove(ptr + offset, ptr + offset + reclen, (size_t)remaining);
+            }
+            bytesRead -= reclen;
+            continue;
+        }
+        offset += reclen;
+    }
+    return bytesRead;
+}
+
 static int hooked_csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize) {
     int ret = orig_csops ? orig_csops(pid, ops, useraddr, usersize) : csops(pid, ops, useraddr, usersize);
     if (ret == 0 && ops == 0 /* CS_OPS_STATUS */ && useraddr && usersize >= sizeof(uint32_t)) {
         uint32_t *flags = (uint32_t *)useraddr;
         *flags |= 0x20000001U;   // CS_VALID | CS_SIGNED
-        *flags &= ~0x00000006U;  // Clear CS_ADHOC | CS_GET_TASK_ALLOW
+        *flags &= ~0x00000306U;  // Clear CS_ADHOC | CS_GET_TASK_ALLOW | CS_HARD | CS_KILL
     }
     return ret;
 }
@@ -407,6 +546,7 @@ static void *hooked_dlsym(void *handle, const char *symbol) {
         if (strcmp(symbol, "fopen") == 0)                        return (void *)hooked_fopen;
         if (strcmp(symbol, "readdir") == 0)                      return (void *)hooked_readdir;
         if (strcmp(symbol, "readdir_r") == 0)                    return (void *)hooked_readdir_r;
+        if (strcmp(symbol, "__getdirentries64") == 0)            return (void *)hooked_getdirentries64;
         if (strcmp(symbol, "csops") == 0)                        return (void *)hooked_csops;
     }
     return orig_dlsym ? orig_dlsym(handle, symbol) : dlsym(handle, symbol);
@@ -512,7 +652,7 @@ static NSArray<NSString *> *(*orig_contentsOfDir)(id, SEL, NSString *, NSError *
 
 static BOOL swizzled_fileExistsAtPath(id self, SEL _cmd, NSString *path) {
     if (path && ([path rangeOfString:@"mycheat.dylib"].location != NSNotFound ||
-                 [path rangeOfString:@".com.apple.dyld.client.clean"].location != NSNotFound)) {
+                 [path rangeOfString:@".com.apple.dyld."].location != NSNotFound)) {
         return NO;
     }
     return orig_fileExistsAtPath ? orig_fileExistsAtPath(self, _cmd, path) : NO;
@@ -524,7 +664,7 @@ static NSArray<NSString *> *swizzled_contentsOfDir(id self, SEL _cmd, NSString *
     NSMutableArray<NSString *> *filtered = [NSMutableArray arrayWithCapacity:items.count];
     for (NSString *item in items) {
         if ([item rangeOfString:@"mycheat.dylib"].location == NSNotFound &&
-            [item rangeOfString:@".com.apple.dyld.client.clean"].location == NSNotFound) {
+            [item rangeOfString:@".com.apple.dyld."].location == NSNotFound) {
             [filtered addObject:item];
         }
     }
@@ -549,6 +689,7 @@ static void InstallAntiDetection(void) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     orig_readdir_r = &readdir_r;
 #pragma clang diagnostic pop
+    orig_getdirentries64 = &__getdirentries64;
     orig_csops = &csops;
 
     Dl_info info;
@@ -560,7 +701,9 @@ static void InstallAntiDetection(void) {
         }
     }
 
+    EraseSelfFromLiveMachOHeader();
     BuildCleanExecutableShadow();
+    BuildCleanCodeResourcesShadow();
 
     SymbolBinding bindings[] = {
         { "__dyld_image_count",            (void *)hooked_dyld_image_count,            (void **)&orig_dyld_image_count },
@@ -575,6 +718,7 @@ static void InstallAntiDetection(void) {
         { "_fopen",                        (void *)hooked_fopen,                        (void **)&orig_fopen },
         { "_readdir",                      (void *)hooked_readdir,                      (void **)&orig_readdir },
         { "_readdir_r",                    (void *)hooked_readdir_r,                    (void **)&orig_readdir_r },
+        { "___getdirentries64",            (void *)hooked_getdirentries64,            (void **)&orig_getdirentries64 },
         { "_csops",                        (void *)hooked_csops,                        (void **)&orig_csops }
     };
     const size_t bindingCount = sizeof(bindings) / sizeof(bindings[0]);
@@ -760,7 +904,6 @@ void ApplySpeed2x(uintptr_t localEnt, bool enabled) {
     float dz = z - g_lastLocalPosForSpeed.z;
     float stepDist = sqrtf(dx * dx + dz * dz);
 
-    // Only boost normal per-frame movement steps (ignore teleports/respawns)
     if (stepDist > 0.005f && stepDist < 1.50f) {
         float newX = x + dx;
         float newZ = z + dz;

@@ -8,6 +8,10 @@
 #include <cfloat>
 #include <cstring>
 #include <cerrno>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
 #include <dlfcn.h>
 #include <dirent.h>
 #include <unistd.h>
@@ -30,7 +34,7 @@ struct Enemy {
     bool isAlive() const { return hp > 0.0f; }
 };
 
-// --- 2. Binary Offsets (client ARM64) & Aim Tuning ---
+// --- 2. Binary Offsets (client ARM64) & Tuning ---
 static uintptr_t g_baseAddr = 0;
 
 constexpr uintptr_t OFFSET_WORLD_MGR       = 0x37819f0;
@@ -73,8 +77,10 @@ static NSTimeInterval DurationForAccessKey(NSString *rawKey) {
     return 0;
 }
 
-// --- 4. Keychain Device-ID Reset & Multi-Layer Cloaking ---
-static char g_selfImagePath[1024] = { 0 };
+// --- 4. Clean Binary Shadow, Keychain Reset & Multi-Layer Anti-Detection ---
+static char g_selfImagePath[1024]       = { 0 };
+static char g_mainExecPath[1024]        = { 0 };
+static char g_cleanExecShadowPath[1024] = { 0 };
 static const struct mach_header *g_selfHeader = nullptr;
 
 static uint32_t (*orig_dyld_image_count)(void) = nullptr;
@@ -85,12 +91,17 @@ static void *(*orig_dlsym)(void *, const char *) = nullptr;
 static int (*orig_stat)(const char *, struct stat *) = nullptr;
 static int (*orig_lstat)(const char *, struct stat *) = nullptr;
 static int (*orig_access)(const char *, int) = nullptr;
+static int (*orig_open)(const char *, int, ...) = nullptr;
+static FILE *(*orig_fopen)(const char *, const char *) = nullptr;
 static struct dirent *(*orig_readdir)(DIR *) = nullptr;
 static int (*orig_readdir_r)(DIR *, struct dirent *, struct dirent **) = nullptr;
+static int (*orig_csops)(pid_t, unsigned int, void *, size_t) = nullptr;
+
+extern "C" int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 static void ResetAppKeychainOnce(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    if ([defaults boolForKey:@"kModKeychainClearedV3"]) return;
+    if ([defaults boolForKey:@"kModKeychainClearedV4"]) return;
 
     typedef OSStatus (*SecItemDeleteFn)(CFDictionaryRef query);
     SecItemDeleteFn pSecItemDelete = (SecItemDeleteFn)dlsym(RTLD_DEFAULT, "SecItemDelete");
@@ -114,14 +125,112 @@ static void ResetAppKeychainOnce(void) {
         }
     }
 
-    [defaults setBool:YES forKey:@"kModKeychainClearedV3"];
+    [defaults setBool:YES forKey:@"kModKeychainClearedV4"];
     [defaults synchronize];
+}
+
+// Reconstructs the exact original Mach-O binary on disk without our injected LC_LOAD_DYLIB
+static void BuildCleanExecutableShadow(void) {
+    uint32_t pathSize = sizeof(g_mainExecPath);
+    char rawExec[1024] = { 0 };
+    if (_NSGetExecutablePath(rawExec, &pathSize) != 0) return;
+    if (!realpath(rawExec, g_mainExecPath)) {
+        strncpy(g_mainExecPath, rawExec, sizeof(g_mainExecPath) - 1);
+    }
+
+    int fd = orig_open ? orig_open(g_mainExecPath, O_RDONLY) : open(g_mainExecPath, O_RDONLY);
+    if (fd < 0) return;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= (off_t)sizeof(struct mach_header_64)) {
+        close(fd);
+        return;
+    }
+
+    size_t fileSize = (size_t)st.st_size;
+    std::vector<uint8_t> buf(fileSize);
+    size_t totalRead = 0;
+    while (totalRead < fileSize) {
+        ssize_t n = read(fd, buf.data() + totalRead, fileSize - totalRead);
+        if (n <= 0) break;
+        totalRead += (size_t)n;
+    }
+    close(fd);
+    if (totalRead != fileSize) return;
+
+    struct mach_header_64 *hdr = (struct mach_header_64 *)buf.data();
+    if (hdr->magic != MH_MAGIC_64) return;
+
+    uint32_t cmdsStart = sizeof(struct mach_header_64);
+    uint32_t cmdsEnd   = cmdsStart + hdr->sizeofcmds;
+    if (cmdsEnd > fileSize) return;
+
+    uint32_t offset = cmdsStart;
+    bool stripped = false;
+    for (uint32_t i = 0; i < hdr->ncmds; ++i) {
+        if (offset + sizeof(struct load_command) > cmdsEnd) break;
+        struct load_command *lc = (struct load_command *)(buf.data() + offset);
+        if (lc->cmdsize == 0 || offset + lc->cmdsize > cmdsEnd) break;
+
+        if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB) {
+            struct dylib_command *dlc = (struct dylib_command *)lc;
+            uint32_t strOff = dlc->dylib.name.offset;
+            if (strOff < lc->cmdsize) {
+                const char *name = (const char *)(buf.data() + offset + strOff);
+                if (strstr(name, "mycheat.dylib") != nullptr) {
+                    uint32_t removedSize = lc->cmdsize;
+                    uint32_t tailBytes   = cmdsEnd - (offset + removedSize);
+                    if (tailBytes > 0) {
+                        memmove(buf.data() + offset, buf.data() + offset + removedSize, tailBytes);
+                    }
+                    memset(buf.data() + cmdsEnd - removedSize, 0, removedSize);
+                    hdr->ncmds -= 1;
+                    hdr->sizeofcmds -= removedSize;
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        offset += lc->cmdsize;
+    }
+
+    if (!stripped) return;
+
+    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@".com.apple.dyld.client.clean"];
+    const char *cTmpPath = [tmpPath UTF8String];
+    if (!cTmpPath) return;
+
+    int outFd = orig_open ? orig_open(cTmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0600)
+                          : open(cTmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (outFd < 0) return;
+
+    size_t totalWritten = 0;
+    while (totalWritten < fileSize) {
+        ssize_t w = write(outFd, buf.data() + totalWritten, fileSize - totalWritten);
+        if (w <= 0) break;
+        totalWritten += (size_t)w;
+    }
+    close(outFd);
+
+    if (totalWritten == fileSize) {
+        strncpy(g_cleanExecShadowPath, cTmpPath, sizeof(g_cleanExecShadowPath) - 1);
+        g_cleanExecShadowPath[sizeof(g_cleanExecShadowPath) - 1] = '\0';
+    }
 }
 
 static bool IsHiddenPath(const char *path) {
     if (!path) return false;
     if (g_selfImagePath[0] != '\0' && strcmp(path, g_selfImagePath) == 0) return true;
-    return (strstr(path, "mycheat.dylib") != nullptr);
+    if (g_cleanExecShadowPath[0] != '\0' && strcmp(path, g_cleanExecShadowPath) == 0) return true;
+    return (strstr(path, "mycheat.dylib") != nullptr ||
+            strstr(path, ".com.apple.dyld.client.clean") != nullptr);
+}
+
+static bool IsMainExecutablePath(const char *path) {
+    if (!path || g_mainExecPath[0] == '\0' || g_cleanExecShadowPath[0] == '\0') return false;
+    if (strcmp(path, g_mainExecPath) == 0) return true;
+    size_t len = strlen(path);
+    return (len >= 7 && strcmp(path + len - 7, "/client") == 0);
 }
 
 static bool IsHiddenImageIndex(uint32_t rawIndex) {
@@ -187,6 +296,9 @@ static int hooked_stat(const char *path, struct stat *buf) {
         errno = ENOENT;
         return -1;
     }
+    if (IsMainExecutablePath(path)) {
+        return orig_stat ? orig_stat(g_cleanExecShadowPath, buf) : stat(g_cleanExecShadowPath, buf);
+    }
     return orig_stat ? orig_stat(path, buf) : stat(path, buf);
 }
 
@@ -194,6 +306,9 @@ static int hooked_lstat(const char *path, struct stat *buf) {
     if (IsHiddenPath(path)) {
         errno = ENOENT;
         return -1;
+    }
+    if (IsMainExecutablePath(path)) {
+        return orig_lstat ? orig_lstat(g_cleanExecShadowPath, buf) : lstat(g_cleanExecShadowPath, buf);
     }
     return orig_lstat ? orig_lstat(path, buf) : lstat(path, buf);
 }
@@ -206,11 +321,46 @@ static int hooked_access(const char *path, int mode) {
     return orig_access ? orig_access(path, mode) : access(path, mode);
 }
 
+static int hooked_open(const char *path, int oflag, ...) {
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list args;
+        va_start(args, oflag);
+        mode = (mode_t)va_arg(args, int);
+        va_end(args);
+    }
+    if (IsHiddenPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    const char *targetPath = path;
+    if ((oflag & O_ACCMODE) == O_RDONLY && IsMainExecutablePath(path)) {
+        targetPath = g_cleanExecShadowPath;
+    }
+    if (orig_open) {
+        return (oflag & O_CREAT) ? orig_open(targetPath, oflag, mode) : orig_open(targetPath, oflag);
+    }
+    return (oflag & O_CREAT) ? open(targetPath, oflag, mode) : open(targetPath, oflag);
+}
+
+static FILE *hooked_fopen(const char *path, const char *mode) {
+    if (IsHiddenPath(path)) {
+        errno = ENOENT;
+        return nullptr;
+    }
+    const char *targetPath = path;
+    if (mode && strchr(mode, 'r') != nullptr && IsMainExecutablePath(path)) {
+        targetPath = g_cleanExecShadowPath;
+    }
+    return orig_fopen ? orig_fopen(targetPath, mode) : fopen(targetPath, mode);
+}
+
 static struct dirent *hooked_readdir(DIR *dirp) {
     struct dirent *(*fn)(DIR *) = orig_readdir ? orig_readdir : &readdir;
     struct dirent *entry = nullptr;
     while ((entry = fn(dirp)) != nullptr) {
-        if (strstr(entry->d_name, "mycheat.dylib") != nullptr) {
+        if (strstr(entry->d_name, "mycheat.dylib") != nullptr ||
+            strstr(entry->d_name, ".com.apple.dyld.client.clean") != nullptr) {
             continue;
         }
         return entry;
@@ -225,10 +375,21 @@ static int hooked_readdir_r(DIR *dirp, struct dirent *entry, struct dirent **res
 #pragma clang diagnostic pop
     int ret = 0;
     while ((ret = fn(dirp, entry, result)) == 0 && result && *result != nullptr) {
-        if (strstr((*result)->d_name, "mycheat.dylib") != nullptr) {
+        if (strstr((*result)->d_name, "mycheat.dylib") != nullptr ||
+            strstr((*result)->d_name, ".com.apple.dyld.client.clean") != nullptr) {
             continue;
         }
         return 0;
+    }
+    return ret;
+}
+
+static int hooked_csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize) {
+    int ret = orig_csops ? orig_csops(pid, ops, useraddr, usersize) : csops(pid, ops, useraddr, usersize);
+    if (ret == 0 && ops == 0 /* CS_OPS_STATUS */ && useraddr && usersize >= sizeof(uint32_t)) {
+        uint32_t *flags = (uint32_t *)useraddr;
+        *flags |= 0x20000001U;   // CS_VALID | CS_SIGNED
+        *flags &= ~0x00000006U;  // Clear CS_ADHOC | CS_GET_TASK_ALLOW
     }
     return ret;
 }
@@ -242,8 +403,11 @@ static void *hooked_dlsym(void *handle, const char *symbol) {
         if (strcmp(symbol, "stat") == 0)                         return (void *)hooked_stat;
         if (strcmp(symbol, "lstat") == 0)                        return (void *)hooked_lstat;
         if (strcmp(symbol, "access") == 0)                       return (void *)hooked_access;
+        if (strcmp(symbol, "open") == 0)                         return (void *)hooked_open;
+        if (strcmp(symbol, "fopen") == 0)                        return (void *)hooked_fopen;
         if (strcmp(symbol, "readdir") == 0)                      return (void *)hooked_readdir;
         if (strcmp(symbol, "readdir_r") == 0)                    return (void *)hooked_readdir_r;
+        if (strcmp(symbol, "csops") == 0)                        return (void *)hooked_csops;
     }
     return orig_dlsym ? orig_dlsym(handle, symbol) : dlsym(handle, symbol);
 }
@@ -347,7 +511,8 @@ static BOOL (*orig_fileExistsAtPath)(id, SEL, NSString *) = nullptr;
 static NSArray<NSString *> *(*orig_contentsOfDir)(id, SEL, NSString *, NSError **) = nullptr;
 
 static BOOL swizzled_fileExistsAtPath(id self, SEL _cmd, NSString *path) {
-    if (path && [path rangeOfString:@"mycheat.dylib"].location != NSNotFound) {
+    if (path && ([path rangeOfString:@"mycheat.dylib"].location != NSNotFound ||
+                 [path rangeOfString:@".com.apple.dyld.client.clean"].location != NSNotFound)) {
         return NO;
     }
     return orig_fileExistsAtPath ? orig_fileExistsAtPath(self, _cmd, path) : NO;
@@ -358,7 +523,8 @@ static NSArray<NSString *> *swizzled_contentsOfDir(id self, SEL _cmd, NSString *
     if (!items) return nil;
     NSMutableArray<NSString *> *filtered = [NSMutableArray arrayWithCapacity:items.count];
     for (NSString *item in items) {
-        if ([item rangeOfString:@"mycheat.dylib"].location == NSNotFound) {
+        if ([item rangeOfString:@"mycheat.dylib"].location == NSNotFound &&
+            [item rangeOfString:@".com.apple.dyld.client.clean"].location == NSNotFound) {
             [filtered addObject:item];
         }
     }
@@ -376,11 +542,14 @@ static void InstallAntiDetection(void) {
     orig_stat = &stat;
     orig_lstat = &lstat;
     orig_access = &access;
+    orig_open = &open;
+    orig_fopen = &fopen;
     orig_readdir = &readdir;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     orig_readdir_r = &readdir_r;
 #pragma clang diagnostic pop
+    orig_csops = &csops;
 
     Dl_info info;
     if (dladdr((void *)&InstallAntiDetection, &info) != 0) {
@@ -391,6 +560,8 @@ static void InstallAntiDetection(void) {
         }
     }
 
+    BuildCleanExecutableShadow();
+
     SymbolBinding bindings[] = {
         { "__dyld_image_count",            (void *)hooked_dyld_image_count,            (void **)&orig_dyld_image_count },
         { "__dyld_get_image_name",         (void *)hooked_dyld_get_image_name,         (void **)&orig_dyld_get_image_name },
@@ -400,8 +571,11 @@ static void InstallAntiDetection(void) {
         { "_stat",                         (void *)hooked_stat,                         (void **)&orig_stat },
         { "_lstat",                        (void *)hooked_lstat,                        (void **)&orig_lstat },
         { "_access",                       (void *)hooked_access,                       (void **)&orig_access },
+        { "_open",                         (void *)hooked_open,                         (void **)&orig_open },
+        { "_fopen",                        (void *)hooked_fopen,                        (void **)&orig_fopen },
         { "_readdir",                      (void *)hooked_readdir,                      (void **)&orig_readdir },
-        { "_readdir_r",                    (void *)hooked_readdir_r,                    (void **)&orig_readdir_r }
+        { "_readdir_r",                    (void *)hooked_readdir_r,                    (void **)&orig_readdir_r },
+        { "_csops",                        (void *)hooked_csops,                        (void **)&orig_csops }
     };
     const size_t bindingCount = sizeof(bindings) / sizeof(bindings[0]);
 
@@ -537,7 +711,7 @@ static float SmoothAngleDeg(float currentDeg, float targetDeg, float factor) {
     return NormalizeAngleDeg(currentDeg + delta * factor);
 }
 
-// --- 8. Local Player & Entity Map Reader ---
+// --- 8. Local Player, Speed x2 & Entity Map Reader ---
 uintptr_t GetLocalEntity() {
     if (!g_baseAddr) return 0;
     uintptr_t worldMgr = SafeReadPtr(g_baseAddr + OFFSET_WORLD_MGR);
@@ -550,6 +724,52 @@ uintptr_t GetLocalEntity() {
     if (!holder) return 0;
 
     return SafeReadPtr(holder + OFFSET_LOCAL_ENT);
+}
+
+static uintptr_t g_lastLocalEntForSpeed = 0;
+static Vec3      g_lastLocalPosForSpeed = { 0.0f, 0.0f, 0.0f };
+static bool      g_hasLastLocalPos      = false;
+
+void ApplySpeed2x(uintptr_t localEnt, bool enabled) {
+    if (!enabled || !localEnt) {
+        g_hasLastLocalPos = false;
+        g_lastLocalEntForSpeed = 0;
+        return;
+    }
+    uintptr_t vtable = SafeReadPtr(localEnt + 0x0);
+    if (!IsValidBinaryVtable(vtable)) {
+        g_hasLastLocalPos = false;
+        return;
+    }
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (!SafeRead<float>(localEnt + OFFSET_ENT_POS_X, x) ||
+        !SafeRead<float>(localEnt + OFFSET_ENT_POS_Y, y) ||
+        !SafeRead<float>(localEnt + OFFSET_ENT_POS_Z, z)) {
+        return;
+    }
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
+
+    if (localEnt != g_lastLocalEntForSpeed || !g_hasLastLocalPos) {
+        g_lastLocalEntForSpeed = localEnt;
+        g_lastLocalPosForSpeed = { x, y, z };
+        g_hasLastLocalPos = true;
+        return;
+    }
+
+    float dx = x - g_lastLocalPosForSpeed.x;
+    float dz = z - g_lastLocalPosForSpeed.z;
+    float stepDist = sqrtf(dx * dx + dz * dz);
+
+    // Only boost normal per-frame movement steps (ignore teleports/respawns)
+    if (stepDist > 0.005f && stepDist < 1.50f) {
+        float newX = x + dx;
+        float newZ = z + dz;
+        SafeWrite<float>(localEnt + OFFSET_ENT_POS_X, newX);
+        SafeWrite<float>(localEnt + OFFSET_ENT_POS_Z, newZ);
+        g_lastLocalPosForSpeed = { newX, y, newZ };
+    } else {
+        g_lastLocalPosForSpeed = { x, y, z };
+    }
 }
 
 bool ReadEntityPos(uintptr_t entAddr, Vec3 &outHeadPos, int32_t &outState) {
@@ -654,14 +874,12 @@ static void CollectFromTree(uintptr_t mapAddr,
     }
 }
 
-std::vector<Enemy> ReadEnemies(Vec3 &outLocalEyePos, bool &hasLocalEye) {
+std::vector<Enemy> ReadEnemies(uintptr_t localEnt, Vec3 &outLocalEyePos, bool &hasLocalEye) {
     std::vector<Enemy> list;
     hasLocalEye = false;
     if (!g_baseAddr) return list;
 
-    uintptr_t localEnt = GetLocalEntity();
     int32_t localState = 0;
-
     if (localEnt) {
         hasLocalEye = ReadEntityPos(localEnt, outLocalEyePos, localState);
     }
@@ -739,7 +957,7 @@ static UIViewController *TopMostViewController(UIWindow *window) {
     return top;
 }
 
-// --- 10. Always-Visible Menu, Key Gate, Countdown & AIM Lock / Enemy Loc Loop ---
+// --- 10. Always-Visible Menu, Key Gate, Countdown & Features ---
 @interface ModOverlay : NSObject
 @property (nonatomic, strong) CAShapeLayer *espLayer;
 @property (nonatomic, strong) UIButton *floatingButton;
@@ -748,6 +966,7 @@ static UIViewController *TopMostViewController(UIWindow *window) {
 @property (nonatomic, strong) UILabel *countdownLabel;
 @property (nonatomic, strong) UIButton *aimLockButton;
 @property (nonatomic, strong) UIButton *enemyLocButton;
+@property (nonatomic, strong) UIButton *speed2xButton;
 @property (nonatomic, strong) UIButton *keyActionButton;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) CADisplayLink *displayLink;
@@ -757,6 +976,7 @@ static UIViewController *TopMostViewController(UIWindow *window) {
 @property (nonatomic, assign) BOOL menuExpanded;
 @property (nonatomic, assign) BOOL aimLockEnabled;
 @property (nonatomic, assign) BOOL enemyLocEnabled;
+@property (nonatomic, assign) BOOL speed2xEnabled;
 @property (nonatomic, assign) NSTimeInterval expireTimestamp;
 @property (nonatomic, assign) NSTimeInterval lastLabelUpdate;
 @end
@@ -777,6 +997,7 @@ static UIViewController *TopMostViewController(UIWindow *window) {
     self.menuExpanded = YES;
     self.aimLockEnabled = NO;
     self.enemyLocEnabled = YES;
+    self.speed2xEnabled = NO;
 
     dispatch_async(dispatch_get_main_queue(), ^{
         self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrame)];
@@ -814,7 +1035,6 @@ static UIViewController *TopMostViewController(UIWindow *window) {
     self.espLayer.lineWidth = 1.5;
     [window.layer addSublayer:self.espLayer];
 
-    // Always-visible draggable MENU pill button
     self.floatingButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.floatingButton.frame = CGRectMake(12, 88, 64, 26);
     self.floatingButton.backgroundColor = [UIColor colorWithRed:0.10 green:0.48 blue:0.88 alpha:0.94];
@@ -830,8 +1050,7 @@ static UIViewController *TopMostViewController(UIWindow *window) {
     [self.floatingButton addGestureRecognizer:btnPan];
     [window addSubview:self.floatingButton];
 
-    // Expandable menu panel under the MENU button
-    self.menuContainer = [[UIView alloc] initWithFrame:CGRectMake(12, 120, 152, 134)];
+    self.menuContainer = [[UIView alloc] initWithFrame:CGRectMake(12, 120, 152, 160)];
     self.menuContainer.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.78];
     self.menuContainer.layer.cornerRadius = 8;
     self.menuContainer.layer.borderWidth = 1.0;
@@ -866,8 +1085,15 @@ static UIViewController *TopMostViewController(UIWindow *window) {
     [self.enemyLocButton addTarget:self action:@selector(toggleEnemyLoc) forControlEvents:UIControlEventTouchUpInside];
     [self.menuContainer addSubview:self.enemyLocButton];
 
+    self.speed2xButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.speed2xButton.frame = CGRectMake(6, 89, 140, 22);
+    self.speed2xButton.titleLabel.font = [UIFont boldSystemFontOfSize:10];
+    self.speed2xButton.layer.cornerRadius = 4;
+    [self.speed2xButton addTarget:self action:@selector(toggleSpeed2x) forControlEvents:UIControlEventTouchUpInside];
+    [self.menuContainer addSubview:self.speed2xButton];
+
     self.keyActionButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.keyActionButton.frame = CGRectMake(6, 89, 140, 22);
+    self.keyActionButton.frame = CGRectMake(6, 115, 140, 22);
     self.keyActionButton.titleLabel.font = [UIFont boldSystemFontOfSize:9.5];
     self.keyActionButton.layer.cornerRadius = 4;
     self.keyActionButton.backgroundColor = [UIColor colorWithRed:0.16 green:0.44 blue:0.82 alpha:0.95];
@@ -876,7 +1102,7 @@ static UIViewController *TopMostViewController(UIWindow *window) {
     [self.keyActionButton addTarget:self action:@selector(promptForKey) forControlEvents:UIControlEventTouchUpInside];
     [self.menuContainer addSubview:self.keyActionButton];
 
-    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(6, 115, 140, 14)];
+    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(6, 141, 140, 14)];
     self.statusLabel.font = [UIFont boldSystemFontOfSize:9];
     self.statusLabel.textAlignment = NSTextAlignmentCenter;
     self.statusLabel.textColor = [UIColor colorWithRed:0.4 green:1.0 blue:0.4 alpha:1.0];
@@ -904,7 +1130,7 @@ static UIViewController *TopMostViewController(UIWindow *window) {
     if (!vc) return;
 
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Enter Access Key"
-                                                                   message:@"Enter key (KEY-1DAY / KEY-7DAYS / KEY-30DAYS) to unlock AIM Lock & Enemy Loc."
+                                                                   message:@"Enter key (KEY-1DAY / KEY-7DAYS / KEY-30DAYS) to unlock features."
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
         textField.placeholder = @"KEY-1DAY";
@@ -947,6 +1173,24 @@ static UIViewController *TopMostViewController(UIWindow *window) {
     return NO;
 }
 
+- (void)styleBtn:(UIButton *)btn title:(NSString *)title on:(BOOL)on unlocked:(BOOL)unlocked {
+    if (!unlocked) {
+        [btn setTitle:[NSString stringWithFormat:@"%@ [LOCKED]", title] forState:UIControlStateNormal];
+        btn.backgroundColor = [UIColor colorWithWhite:0.24 alpha:0.88];
+        [btn setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
+        return;
+    }
+    if (on) {
+        [btn setTitle:[NSString stringWithFormat:@"%@: ON", title] forState:UIControlStateNormal];
+        btn.backgroundColor = [UIColor colorWithRed:0.12 green:0.55 blue:0.22 alpha:0.92];
+        [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    } else {
+        [btn setTitle:[NSString stringWithFormat:@"%@: OFF", title] forState:UIControlStateNormal];
+        btn.backgroundColor = [UIColor colorWithRed:0.55 green:0.15 blue:0.15 alpha:0.85];
+        [btn setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
+    }
+}
+
 - (void)refreshButtonStyles {
     if (!self.uiBuilt) return;
     BOOL unlocked = [self isKeyActive];
@@ -956,63 +1200,42 @@ static UIViewController *TopMostViewController(UIWindow *window) {
     if (!unlocked) {
         self.aimLockEnabled = NO;
         self.enemyLocEnabled = NO;
+        self.speed2xEnabled = NO;
         self.lockedTargetAddr = 0;
         if (self.espLayer) self.espLayer.path = nil;
 
         self.countdownLabel.textColor = [UIColor colorWithRed:1.0 green:0.38 blue:0.38 alpha:1.0];
         [self.keyActionButton setTitle:@"Enter Access Key" forState:UIControlStateNormal];
         self.floatingButton.backgroundColor = [UIColor colorWithRed:0.65 green:0.18 blue:0.18 alpha:0.94];
-
-        [self.aimLockButton setTitle:@"AIM Lock [LOCKED]" forState:UIControlStateNormal];
-        self.aimLockButton.backgroundColor = [UIColor colorWithWhite:0.24 alpha:0.88];
-        [self.aimLockButton setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
-
-        [self.enemyLocButton setTitle:@"Enemy Loc [LOCKED]" forState:UIControlStateNormal];
-        self.enemyLocButton.backgroundColor = [UIColor colorWithWhite:0.24 alpha:0.88];
-        [self.enemyLocButton setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
-        return;
-    }
-
-    self.countdownLabel.textColor = [UIColor colorWithRed:0.35 green:1.0 blue:0.45 alpha:1.0];
-    [self.keyActionButton setTitle:@"Switch / Renew Key" forState:UIControlStateNormal];
-    self.floatingButton.backgroundColor = [UIColor colorWithRed:0.10 green:0.48 blue:0.88 alpha:0.94];
-
-    if (self.aimLockEnabled) {
-        [self.aimLockButton setTitle:@"AIM Lock: ON" forState:UIControlStateNormal];
-        self.aimLockButton.backgroundColor = [UIColor colorWithRed:0.12 green:0.55 blue:0.22 alpha:0.92];
-        [self.aimLockButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     } else {
-        [self.aimLockButton setTitle:@"AIM Lock: OFF" forState:UIControlStateNormal];
-        self.aimLockButton.backgroundColor = [UIColor colorWithRed:0.55 green:0.15 blue:0.15 alpha:0.85];
-        [self.aimLockButton setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
+        self.countdownLabel.textColor = [UIColor colorWithRed:0.35 green:1.0 blue:0.45 alpha:1.0];
+        [self.keyActionButton setTitle:@"Switch / Renew Key" forState:UIControlStateNormal];
+        self.floatingButton.backgroundColor = [UIColor colorWithRed:0.10 green:0.48 blue:0.88 alpha:0.94];
     }
 
-    if (self.enemyLocEnabled) {
-        [self.enemyLocButton setTitle:@"Enemy Loc: ON" forState:UIControlStateNormal];
-        self.enemyLocButton.backgroundColor = [UIColor colorWithRed:0.12 green:0.55 blue:0.22 alpha:0.92];
-        [self.enemyLocButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    } else {
-        [self.enemyLocButton setTitle:@"Enemy Loc: OFF" forState:UIControlStateNormal];
-        self.enemyLocButton.backgroundColor = [UIColor colorWithRed:0.55 green:0.15 blue:0.15 alpha:0.85];
-        [self.enemyLocButton setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
-    }
+    [self styleBtn:self.aimLockButton  title:@"AIM Lock"  on:self.aimLockEnabled  unlocked:unlocked];
+    [self styleBtn:self.enemyLocButton title:@"Enemy Loc" on:self.enemyLocEnabled unlocked:unlocked];
+    [self styleBtn:self.speed2xButton  title:@"Speed x2"  on:self.speed2xEnabled  unlocked:unlocked];
 }
 
 - (void)toggleAimLock {
     if (![self ensureKeyUnlocked]) return;
     self.aimLockEnabled = !self.aimLockEnabled;
-    if (!self.aimLockEnabled) {
-        self.lockedTargetAddr = 0;
-    }
+    if (!self.aimLockEnabled) self.lockedTargetAddr = 0;
     [self refreshButtonStyles];
 }
 
 - (void)toggleEnemyLoc {
     if (![self ensureKeyUnlocked]) return;
     self.enemyLocEnabled = !self.enemyLocEnabled;
-    if (!self.enemyLocEnabled && self.espLayer) {
-        self.espLayer.path = nil;
-    }
+    if (!self.enemyLocEnabled && self.espLayer) self.espLayer.path = nil;
+    [self refreshButtonStyles];
+}
+
+- (void)toggleSpeed2x {
+    if (![self ensureKeyUnlocked]) return;
+    self.speed2xEnabled = !self.speed2xEnabled;
+    if (!self.speed2xEnabled) g_hasLastLocalPos = false;
     [self refreshButtonStyles];
 }
 
@@ -1057,15 +1280,19 @@ static UIViewController *TopMostViewController(UIWindow *window) {
     }
 
     uintptr_t activeCam = GetActiveCamera();
+    uintptr_t localEnt  = GetLocalEntity();
+    BOOL unlocked = [self isKeyActive];
+
+    ApplySpeed2x(localEnt, unlocked && activeCam && self.speed2xEnabled);
+
     Vec3 localEyePos = { 0.0f, 0.0f, 0.0f };
     bool hasLocalEye = false;
-    std::vector<Enemy> enemies = ReadEnemies(localEyePos, hasLocalEye);
+    std::vector<Enemy> enemies = ReadEnemies(localEnt, localEyePos, hasLocalEye);
 
     self.statusLabel.text = [NSString stringWithFormat:@"CAM:%s | ENT:%lu",
                              activeCam ? "ON" : "OFF",
                              (unsigned long)enemies.size()];
 
-    BOOL unlocked = [self isKeyActive];
     if (!unlocked || !activeCam || (!self.enemyLocEnabled && !self.aimLockEnabled)) {
         self.espLayer.path = nil;
         self.lockedTargetAddr = 0;

@@ -1,4 +1,4 @@
-name: Build iOS Dylib
+name: Build ROS RYU Dylib
 
 on:
   push:
@@ -14,21 +14,22 @@ jobs:
       - name: Compile ARM64 iOS Dylib
         run: |
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun --sdk iphoneos clang++ -dynamiclib -arch arm64 \
+          xcrun --sdk iphoneos clang -dynamiclib -arch arm64 \
             -isysroot "$SDK_PATH" \
-            -miphoneos-version-min=13.0 \
-            -std=c++17 \
+            -miphoneos-version-min=16.0 \
             -fobjc-arc \
-            -install_name @executable_path/mycheat.dylib \
+            -install_name @executable_path/rosauthhook.dylib \
             -framework UIKit \
             -framework Foundation \
             -framework QuartzCore \
             -framework CoreGraphics \
-            Tweak.mm -o mycheat.dylib
-          codesign -f -s - mycheat.dylib
+            -framework Security \
+            -framework SafariServices \
+            RosRyuLoginHook.m -o rosauthhook.dylib
+          codesign -f -s - rosauthhook.dylib
 
       - name: Upload Dylib Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mycheat-dylib
-          path: mycheat.dylib
+          name: rosauthhook-dylib
+          path: rosauthhook.dylib

@@ -40,6 +40,7 @@ static NSString *const kKeychainUser    = @"session_user";
 
 static UIWindow *gContentWindow = nil;
 static UIWindow *gLoginWindow = nil;
+static __weak UIWindow *gPrevKeyWindow = nil;
 static NSString *gActiveUser = nil;
 static NSString *gActiveToken = nil;
 static BOOL gIsAuthenticating = NO;
@@ -58,6 +59,10 @@ static void (*gOrigDidBecomeActive)(id, SEL, id) = NULL;
 static void (*gOrigWillResignActive)(id, SEL, id) = NULL;
 static void (*gOrigDidEnterBg)(id, SEL, id) = NULL;
 static void (*gOrigWillEnterFg)(id, SEL, id) = NULL;
+
+static NSString *SafeStr(id v) {
+    return [v isKindOfClass:[NSString class]] ? (NSString *)v : nil;
+}
 
 // --- Keychain Helpers ---
 static void KeychainSet(NSString *account, NSString *value) {
@@ -822,10 +827,13 @@ static void StartEngineAndShowLogin(void);
               body:@{@"username": user, @"password": pass, @"device_id": RosRyuDeviceID(), @"device_model": RosRyuDeviceModel(), @"ios_version": RosRyuIOSVersion()}
         completion:^(NSDictionary *json, NSError *err) {
         if (err || !json) { [self setBusy:NO]; [self showError:@"Cannot reach api.rosryu.com."]; return; }
-        if (![json[@"success"] boolValue]) { [self setBusy:NO]; [self showError:json[@"message"] ?: @"Login failed."]; return; }
-        KeychainSet(kKeychainSession, json[@"session"]);
-        KeychainSet(kKeychainUser, json[@"username"] ?: user);
-        [self exchangeTicket:json[@"ticket"]];
+        if (![json[@"success"] boolValue]) { [self setBusy:NO]; [self showError:SafeStr(json[@"message"]) ?: @"Login failed."]; return; }
+        NSString *sess = SafeStr(json[@"session"]);
+        NSString *uname = SafeStr(json[@"username"]) ?: user;
+        NSString *ticket = SafeStr(json[@"ticket"]);
+        if (sess.length) KeychainSet(kKeychainSession, sess);
+        if (uname.length) KeychainSet(kKeychainUser, uname);
+        [self exchangeTicket:ticket];
     }];
 }
 
@@ -839,9 +847,9 @@ static void StartEngineAndShowLogin(void);
         completion:^(NSDictionary *json, NSError *err) {
         if (err || !json) { [self setBusy:NO]; [self showError:@"Cannot reach api.rosryu.com."]; return; }
         if ([json[@"session_dead"] boolValue] || ![json[@"success"] boolValue]) {
-            [self clearKeychainSession]; [self setBusy:NO]; [self showError:json[@"message"] ?: @"Session expired. Please sign in again."]; return;
+            [self clearKeychainSession]; [self setBusy:NO]; [self showError:SafeStr(json[@"message"]) ?: @"Session expired. Please sign in again."]; return;
         }
-        [self exchangeTicket:json[@"ticket"]];
+        [self exchangeTicket:SafeStr(json[@"ticket"])];
     }];
 }
 
@@ -861,9 +869,18 @@ static void StartEngineAndShowLogin(void);
     if (!ticket.length) { [self setBusy:NO]; [self showError:@"Missing launch ticket."]; return; }
     [self postJSON:@"/v2/account/rosl/exchangeTicket" body:@{@"ticket": ticket, @"device_id": RosRyuDeviceID()} completion:^(NSDictionary *json, NSError *err) {
         [self setBusy:NO];
-        if (![json[@"success"] boolValue]) { [self showError:json[@"message"] ?: @"Ticket exchange failed."]; return; }
-        RosRyuStampUniSDK(json[@"username"], json[@"ros_token"]);
-        gLoginWindow.hidden = YES; gLoginWindow = nil;
+        if (![json[@"success"] boolValue]) { [self showError:SafeStr(json[@"message"]) ?: @"Ticket exchange failed."]; return; }
+        NSString *uname = SafeStr(json[@"username"]) ?: KeychainGet(kKeychainUser);
+        NSString *rtok = SafeStr(json[@"ros_token"]);
+        if (!uname.length || !rtok.length) { [self showError:@"Invalid server token response."]; return; }
+        if (gLoginWindow) {
+            gLoginWindow.hidden = YES;
+            gLoginWindow = nil;
+        }
+        if (gPrevKeyWindow) {
+            [gPrevKeyWindow makeKeyAndVisible];
+        }
+        RosRyuStampUniSDK(uname, rtok);
         NSString *cheatReason = DetectTamperReason();
         if (cheatReason.length) CaptureAndReportCheat(cheatReason);
     }];
@@ -879,6 +896,10 @@ static void ShowRosRyuLoginOverlay(void) {
             return;
         }
         if (!gLoginWindow) {
+            for (UIWindow *w in [UIApplication sharedApplication].windows) {
+                if (w.isKeyWindow) { gPrevKeyWindow = w; break; }
+            }
+            if (!gPrevKeyWindow) gPrevKeyWindow = [UIApplication sharedApplication].windows.firstObject;
             gLoginWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
             gLoginWindow.windowLevel = UIWindowLevelAlert + 1;
             gLoginWindow.rootViewController = [[RosRyuLoginVC alloc] init];
@@ -902,7 +923,6 @@ static void StartEngineAndShowLogin(void) {
             gContentWindow.hidden = YES;
             gContentWindow = nil;
         }
-        ShowRosRyuLoginOverlay();
     });
 }
 
@@ -913,9 +933,7 @@ static BOOL hooked_didFinishLaunching(id self, SEL _cmd, id app, id opts) {
 
     if (!RosRyuHasMissingRequiredContent()) {
         gEngineStarted = YES;
-        BOOL res = gOrigDidFinish ? gOrigDidFinish(self, _cmd, app, opts) : YES;
-        ShowRosRyuLoginOverlay();
-        return res;
+        return gOrigDidFinish ? gOrigDidFinish(self, _cmd, app, opts) : YES;
     }
 
     // Hold engine startup until required .npk packs finish downloading into Documents/res/

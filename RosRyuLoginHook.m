@@ -59,6 +59,7 @@ static void (*gOrigDidBecomeActive)(id, SEL, id) = NULL;
 static void (*gOrigWillResignActive)(id, SEL, id) = NULL;
 static void (*gOrigDidEnterBg)(id, SEL, id) = NULL;
 static void (*gOrigWillEnterFg)(id, SEL, id) = NULL;
+static UIInterfaceOrientationMask (*gOrigSupportedOrient)(id, SEL, id, id) = NULL;
 
 static NSString *SafeStr(id v) {
     return [v isKindOfClass:[NSString class]] ? (NSString *)v : nil;
@@ -186,12 +187,12 @@ static void RosRyuStampUniSDK(NSString *username, NSString *token) {
         SEL setPropStr = NSSelectorFromString(@"setPropStr:as:");
         SEL setPropInt = NSSelectorFromString(@"setPropInt:as:");
         if (mgr && [mgr respondsToSelector:setPropStr]) {
-            ((void (*)(id, SEL, NSString *, NSString *))objc_msgSend)(mgr, setPropStr, username, @"NT_UID");
-            ((void (*)(id, SEL, NSString *, NSString *))objc_msgSend)(mgr, setPropStr, token, @"SESSION");
-            ((void (*)(id, SEL, NSString *, NSString *))objc_msgSend)(mgr, setPropStr, @"1", @"LOGIN_STAT");
+            ((void (*)(id, SEL, NSString *, NSString *))objc_msgSend)(mgr, setPropStr, @"NT_UID", username);
+            ((void (*)(id, SEL, NSString *, NSString *))objc_msgSend)(mgr, setPropStr, @"SESSION", token);
+            ((void (*)(id, SEL, NSString *, NSString *))objc_msgSend)(mgr, setPropStr, @"LOGIN_STAT", @"1");
         }
         if (mgr && [mgr respondsToSelector:setPropInt]) {
-            ((void (*)(id, SEL, NSInteger, NSString *))objc_msgSend)(mgr, setPropInt, 1, @"login_state");
+            ((void (*)(id, SEL, NSString *, int))objc_msgSend)(mgr, setPropInt, @"login_state", 1);
         }
         [[NSNotificationCenter defaultCenter] postNotificationName:@"NT_NOTIFICATION_LOGIN" object:nil userInfo:@{@"LOGIN_STAT": @1}];
     });
@@ -889,6 +890,30 @@ static void StartEngineAndShowLogin(void);
 @end
 
 // --- Launch Flow & Delegate Hooks ---
+static UIWindow *MakeOverlayWindow(CGFloat level, UIViewController *vc) {
+    UIWindow *win = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState == UISceneActivationStateForegroundActive) {
+                win = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+                break;
+            }
+        }
+        if (!win) {
+            for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+                if ([scene isKindOfClass:[UIWindowScene class]]) {
+                    win = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+                    break;
+                }
+            }
+        }
+    }
+    if (!win) win = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    win.windowLevel = level;
+    win.rootViewController = vc;
+    return win;
+}
+
 static void ShowRosRyuLoginOverlay(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gActiveUser.length && gActiveToken.length) {
@@ -900,9 +925,7 @@ static void ShowRosRyuLoginOverlay(void) {
                 if (w.isKeyWindow) { gPrevKeyWindow = w; break; }
             }
             if (!gPrevKeyWindow) gPrevKeyWindow = [UIApplication sharedApplication].windows.firstObject;
-            gLoginWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-            gLoginWindow.windowLevel = UIWindowLevelAlert + 1;
-            gLoginWindow.rootViewController = [[RosRyuLoginVC alloc] init];
+            gLoginWindow = MakeOverlayWindow(UIWindowLevelAlert + 1, [[RosRyuLoginVC alloc] init]);
             [gLoginWindow makeKeyAndVisible];
         }
     });
@@ -938,9 +961,7 @@ static BOOL hooked_didFinishLaunching(id self, SEL _cmd, id app, id opts) {
 
     // Hold engine startup until required .npk packs finish downloading into Documents/res/
     gEngineStarted = NO;
-    gContentWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    gContentWindow.windowLevel = UIWindowLevelAlert + 2;
-    gContentWindow.rootViewController = [[RosRyuContentVC alloc] init];
+    gContentWindow = MakeOverlayWindow(UIWindowLevelAlert + 2, [[RosRyuContentVC alloc] init]);
     [gContentWindow makeKeyAndVisible];
     return YES;
 }
@@ -956,6 +977,14 @@ static void hooked_didEnterBg(id self, SEL _cmd, id app) {
 }
 static void hooked_willEnterFg(id self, SEL _cmd, id app) {
     if (gEngineStarted && gOrigWillEnterFg) gOrigWillEnterFg(self, _cmd, app);
+}
+
+static UIInterfaceOrientationMask hooked_supportedOrientations(id self, SEL _cmd, id app, id window) {
+    if (window && (window == gLoginWindow || window == gContentWindow)) {
+        return UIInterfaceOrientationMaskLandscape;
+    }
+    if (gOrigSupportedOrient) return gOrigSupportedOrient(self, _cmd, app, window);
+    return UIInterfaceOrientationMaskLandscape;
 }
 
 static void hooked_setDelegate(id self, SEL _cmd, id delegate) {
@@ -977,6 +1006,9 @@ static void hooked_setDelegate(id self, SEL _cmd, id delegate) {
 
         Method mFg = class_getInstanceMethod(delCls, @selector(applicationWillEnterForeground:));
         if (mFg) gOrigWillEnterFg = (void (*)(id, SEL, id))method_setImplementation(mFg, (IMP)hooked_willEnterFg);
+
+        Method mOrient = class_getInstanceMethod(delCls, @selector(application:supportedInterfaceOrientationsForWindow:));
+        if (mOrient) gOrigSupportedOrient = (UIInterfaceOrientationMask (*)(id, SEL, id, id))method_setImplementation(mOrient, (IMP)hooked_supportedOrientations);
     }
 }
 

@@ -1,13 +1,21 @@
 // RosRyuLoginHook.m
 // Custom ARM64 iOS library for ROS RYU (rosryu.com).
-// Displays ros_ryu_logo.png from the app bundle on the login screen.
+// Features:
+//   1) Content Gate (RosRyuContentVC): checks ros_content.json, downloads missing
+//      res/*.npk packs from https://cdn.rosryu.com/ios/ with HTTP Range resume & SHA-256
+//      verification BEFORE starting the NeoX engine.
+//   2) Login UI (RosRyuLoginVC): displays ros_ryu_logo.png, authenticates via
+//      https://api.rosryu.com, stores only opaque session token in Keychain.
+//   3) 120 FPS ProMotion CADisplayLink boost + client tamper screenshot reporting.
 //
 // Compile on macOS:
-//   xcrun -sdk iphoneos clang -arch arm64 -shared -fobjc-arc \
-//     -framework UIKit -framework Foundation -framework QuartzCore -framework Security -framework SafariServices \
+//   xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc \
+//     -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
+//     -framework Security -framework SafariServices \
 //     -install_name @executable_path/rosauthhook.dylib \
 //     -o rosauthhook.dylib RosRyuLoginHook.m
 
+#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <SafariServices/SafariServices.h>
@@ -23,19 +31,35 @@
 #define ROS_RYU_TITLE        @"ROS RYU"
 #define ROS_RYU_SUBTITLE     @"RULES OF SURVIVAL • CLASSIC 1.X"
 #define ROS_RYU_API_BASE     @"https://api.rosryu.com"
+#define ROS_RYU_CDN_BASE     @"https://cdn.rosryu.com/ios"
 #define ROS_RYU_REGISTER_URL @"https://rosryu.com/api/lregister"
 
 static NSString *const kKeychainService = @"com.ryu.ros.auth";
 static NSString *const kKeychainSession = @"session_token";
 static NSString *const kKeychainUser    = @"session_user";
 
+static UIWindow *gContentWindow = nil;
 static UIWindow *gLoginWindow = nil;
 static NSString *gActiveUser = nil;
 static NSString *gActiveToken = nil;
 static BOOL gIsAuthenticating = NO;
 static BOOL gAntiCheatReported = NO;
-static void (*gOrigSetFPS)(id, SEL, NSInteger) = NULL;
+static BOOL gDelegateHooked = NO;
+static BOOL gEngineStarted = NO;
 
+static id gAppDelegate = nil;
+static UIApplication *gAppInstance = nil;
+static NSDictionary *gLaunchOptions = nil;
+
+static void (*gOrigSetFPS)(id, SEL, NSInteger) = NULL;
+static void (*gOrigSetDelegate)(id, SEL, id) = NULL;
+static BOOL (*gOrigDidFinish)(id, SEL, id, id) = NULL;
+static void (*gOrigDidBecomeActive)(id, SEL, id) = NULL;
+static void (*gOrigWillResignActive)(id, SEL, id) = NULL;
+static void (*gOrigDidEnterBg)(id, SEL, id) = NULL;
+static void (*gOrigWillEnterFg)(id, SEL, id) = NULL;
+
+// --- Keychain Helpers ---
 static void KeychainSet(NSString *account, NSString *value) {
     NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *query = @{
@@ -65,6 +89,7 @@ static NSString *KeychainGet(NSString *account) {
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
+// --- Device Info & Anti-Cheat ---
 static NSString *RosRyuDeviceID(void) {
     return [UIDevice currentDevice].identifierForVendor.UUIDString ?: @"unknown-device";
 }
@@ -142,6 +167,7 @@ static void CaptureAndReportCheat(NSString *reason) {
     });
 }
 
+// --- UniSDK Handoff & 120 FPS ---
 static void RosRyuStampUniSDK(NSString *username, NSString *token) {
     if (!username.length || !token.length) return;
     gActiveUser = [username copy];
@@ -177,6 +203,366 @@ static void hooked_setPreferredFramesPerSecond(id self, SEL _cmd, NSInteger fps)
     }
 }
 
+// --- Content Manifest & CDN Downloader ---
+@interface RosRyuPack : NSObject
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic, assign) long long size;
+@property (nonatomic, copy) NSString *sha256;
+@property (nonatomic, assign) BOOL optional;
+@end
+@implementation RosRyuPack
+@end
+
+static NSString *RosRyuDocsPath(void) {
+    return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+}
+
+static NSString *RosRyuStoreDir(void) {
+    NSString *appSup = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    return [appSup stringByAppendingPathComponent:@"ros_content"];
+}
+
+static NSString *RosRyuSHA256File(NSString *path) {
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!fh) return nil;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    while (1) {
+        @autoreleasepool {
+            NSData *chunk = [fh readDataOfLength:262144];
+            if (chunk.length == 0) break;
+            CC_SHA256_Update(&ctx, chunk.bytes, (CC_LONG)chunk.length);
+        }
+    }
+    [fh closeFile];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+static NSArray<RosRyuPack *> *RosRyuLoadManifest(void) {
+    NSString *manifestPath = [[NSBundle mainBundle] pathForResource:@"ros_content" ofType:@"json"];
+    if (!manifestPath) return @[];
+    NSData *data = [NSData dataWithContentsOfFile:manifestPath];
+    if (!data) return @[];
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    NSArray *items = json[@"files"];
+    if (![items isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray<RosRyuPack *> *packs = [NSMutableArray array];
+    for (NSDictionary *d in items) {
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        RosRyuPack *p = [[RosRyuPack alloc] init];
+        p.path = d[@"path"] ?: @"";
+        p.size = [d[@"size"] longLongValue];
+        p.sha256 = [(d[@"sha256"] ?: @"") lowercaseString];
+        p.optional = [d[@"optional"] boolValue];
+        if (p.path.length && p.size > 0) [packs addObject:p];
+    }
+    return packs;
+}
+
+static BOOL RosRyuLinkLivePack(RosRyuPack *pack, NSString *verifiedStorePath) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *livePath = [RosRyuDocsPath() stringByAppendingPathComponent:pack.path];
+    [fm createDirectoryAtPath:[livePath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    if ([fm fileExistsAtPath:livePath]) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:livePath error:nil];
+        if ([attrs fileSize] == (unsigned long long)pack.size) return YES;
+        [fm removeItemAtPath:livePath error:nil];
+    }
+    NSError *err = nil;
+    if ([fm linkItemAtPath:verifiedStorePath toPath:livePath error:&err]) return YES;
+    if ([fm createSymbolicLinkAtPath:livePath withDestinationPath:verifiedStorePath error:&err]) return YES;
+    return [fm copyItemAtPath:verifiedStorePath toPath:livePath error:&err];
+}
+
+static BOOL RosRyuIsPackReady(RosRyuPack *pack) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *bundlePath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:pack.path];
+    if ([fm fileExistsAtPath:bundlePath]) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:bundlePath error:nil];
+        if ([attrs fileSize] == (unsigned long long)pack.size) return YES;
+    }
+    NSString *livePath = [RosRyuDocsPath() stringByAppendingPathComponent:pack.path];
+    if ([fm fileExistsAtPath:livePath]) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:livePath error:nil];
+        if ([attrs fileSize] == (unsigned long long)pack.size) return YES;
+    }
+    NSString *storePath = [RosRyuStoreDir() stringByAppendingPathComponent:pack.path];
+    NSString *okPath = [storePath stringByAppendingString:@".ok"];
+    if ([fm fileExistsAtPath:storePath] && [fm fileExistsAtPath:okPath]) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:storePath error:nil];
+        if ([attrs fileSize] == (unsigned long long)pack.size) {
+            return RosRyuLinkLivePack(pack, storePath);
+        }
+    }
+    return NO;
+}
+
+static NSArray<RosRyuPack *> *RosRyuMissingPacks(void) {
+    NSArray<RosRyuPack *> *all = RosRyuLoadManifest();
+    NSMutableArray<RosRyuPack *> *missing = [NSMutableArray array];
+    for (RosRyuPack *p in all) {
+        if (!RosRyuIsPackReady(p)) [missing addObject:p];
+    }
+    return missing;
+}
+
+static BOOL RosRyuHasMissingRequiredContent(void) {
+    for (RosRyuPack *p in RosRyuMissingPacks()) {
+        if (!p.optional) return YES;
+    }
+    return NO;
+}
+
+static void StartEngineAndShowLogin(void);
+
+@interface RosRyuContentVC : UIViewController <NSURLSessionDataDelegate>
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UILabel *detailLabel;
+@property (nonatomic, strong) UIProgressView *progressBar;
+@property (nonatomic, strong) UIButton *retryButton;
+@property (nonatomic, strong) NSArray<RosRyuPack *> *queue;
+@property (nonatomic, assign) NSUInteger currentIndex;
+@property (nonatomic, strong) NSURLSession *session;
+@property (nonatomic, strong) NSFileHandle *outHandle;
+@property (nonatomic, assign) long long haveBytes;
+@property (nonatomic, copy) NSString *currentPartPath;
+@property (nonatomic, copy) NSString *currentStorePath;
+@property (nonatomic, assign) NSInteger lastStatusCode;
+@end
+
+@implementation RosRyuContentVC
+
+- (BOOL)prefersStatusBarHidden { return YES; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithRed:0.04 green:0.05 blue:0.07 alpha:1.0];
+
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = [UIColor colorWithRed:0.07 green:0.08 blue:0.10 alpha:0.98];
+    card.layer.cornerRadius = 12.0;
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    [self.view addSubview:card];
+
+    UIView *headerView = nil;
+    UIImage *logoImg = [UIImage imageNamed:@"ros_ryu_logo.png"];
+    if (logoImg) {
+        UIImageView *iv = [[UIImageView alloc] initWithImage:logoImg];
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        [iv.heightAnchor constraintEqualToConstant:58.0].active = YES;
+        headerView = iv;
+    } else {
+        UILabel *t = [[UILabel alloc] init];
+        t.text = ROS_RYU_TITLE;
+        t.font = [UIFont systemFontOfSize:26.0 weight:UIFontWeightBlack];
+        t.textColor = [UIColor whiteColor];
+        t.textAlignment = NSTextAlignmentCenter;
+        headerView = t;
+    }
+
+    self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightBold];
+    self.statusLabel.textColor = [UIColor whiteColor];
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    self.statusLabel.text = @"Preparing game resources...";
+
+    self.detailLabel = [[UILabel alloc] init];
+    self.detailLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.5 weight:UIFontWeightMedium];
+    self.detailLabel.textColor = [UIColor colorWithWhite:0.70 alpha:1.0];
+    self.detailLabel.textAlignment = NSTextAlignmentCenter;
+    self.detailLabel.numberOfLines = 0;
+    self.detailLabel.text = @"Connecting to cdn.rosryu.com";
+
+    self.progressBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    self.progressBar.progressTintColor = [UIColor whiteColor];
+    self.progressBar.trackTintColor = [UIColor colorWithWhite:1.0 alpha:0.14];
+
+    self.retryButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.retryButton setTitle:@"RETRY DOWNLOAD" forState:UIControlStateNormal];
+    [self.retryButton setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+    self.retryButton.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightBold];
+    self.retryButton.backgroundColor = [UIColor whiteColor];
+    self.retryButton.layer.cornerRadius = 6.0;
+    self.retryButton.hidden = YES;
+    [self.retryButton addTarget:self action:@selector(startDownloads) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[headerView, self.statusLabel, self.progressBar, self.detailLabel, self.retryButton]];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 12.0;
+    [card addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+        [card.widthAnchor constraintEqualToConstant:400.0],
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:22.0],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-22.0],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:22.0],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-22.0],
+        [self.retryButton.heightAnchor constraintEqualToConstant:40.0],
+    ]];
+
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 30.0;
+    self.session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+    [self startDownloads];
+}
+
+- (void)startDownloads {
+    self.retryButton.hidden = YES;
+    self.queue = RosRyuMissingPacks();
+    self.currentIndex = 0;
+
+    long long needBytes = 0;
+    for (RosRyuPack *p in self.queue) {
+        if (!p.optional) needBytes += p.size;
+    }
+    NSDictionary *fsAttrs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:RosRyuDocsPath() error:nil];
+    long long freeBytes = [fsAttrs[NSFileSystemFreeSize] longLongValue];
+    if (freeBytes > 0 && needBytes > freeBytes) {
+        self.statusLabel.text = @"Not enough free storage";
+        self.detailLabel.text = [NSString stringWithFormat:@"Free up %.2f GB and tap Retry.", (double)needBytes / (1024.0 * 1024.0 * 1024.0)];
+        self.retryButton.hidden = NO;
+        return;
+    }
+
+    [self downloadNext];
+}
+
+- (void)downloadNext {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.currentIndex >= self.queue.count) {
+            [self.session finishTasksAndInvalidate];
+            self.statusLabel.text = @"Download complete";
+            self.detailLabel.text = @"Starting ROS RYU...";
+            self.progressBar.progress = 1.0;
+            StartEngineAndShowLogin();
+            return;
+        }
+
+        RosRyuPack *pack = self.queue[self.currentIndex];
+        self.statusLabel.text = [NSString stringWithFormat:@"Downloading game content (%lu/%lu)", (unsigned long)(self.currentIndex + 1), (unsigned long)self.queue.count];
+        self.detailLabel.text = [NSString stringWithFormat:@"%@ (0.0 / %.1f MB)", [pack.path lastPathComponent], (double)pack.size / (1024.0 * 1024.0)];
+        self.progressBar.progress = 0.0;
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        self.currentStorePath = [RosRyuStoreDir() stringByAppendingPathComponent:pack.path];
+        self.currentPartPath = [self.currentStorePath stringByAppendingString:@".part"];
+        [fm createDirectoryAtPath:[self.currentStorePath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+
+        self.haveBytes = 0;
+        if ([fm fileExistsAtPath:self.currentPartPath]) {
+            NSDictionary *attrs = [fm attributesOfItemAtPath:self.currentPartPath error:nil];
+            long long sz = (long long)[attrs fileSize];
+            if (sz > 0 && sz < pack.size) {
+                self.haveBytes = sz;
+            } else if (sz >= pack.size) {
+                [fm removeItemAtPath:self.currentPartPath error:nil];
+            }
+        }
+        if (![fm fileExistsAtPath:self.currentPartPath]) {
+            [fm createFileAtPath:self.currentPartPath contents:nil attributes:nil];
+        }
+        self.outHandle = [NSFileHandle fileHandleForWritingAtPath:self.currentPartPath];
+        if (self.haveBytes > 0) [self.outHandle seekToEndOfFile];
+
+        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/%@", ROS_RYU_CDN_BASE, pack.path]];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+        req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        if (self.haveBytes > 0) {
+            [req setValue:[NSString stringWithFormat:@"bytes=%lld-", self.haveBytes] forHTTPHeaderField:@"Range"];
+        }
+        self.lastStatusCode = 0;
+        [[self.session dataTaskWithRequest:req] resume];
+    });
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+    self.lastStatusCode = http.statusCode;
+    if (http.statusCode == 200 && self.haveBytes > 0) {
+        self.haveBytes = 0;
+        [self.outHandle truncateFileAtOffset:0];
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
+    RosRyuPack *pack = self.queue[self.currentIndex];
+    if (self.lastStatusCode >= 400 || !self.outHandle) return;
+    [self.outHandle writeData:data];
+    self.haveBytes += (long long)data.length;
+    float prog = pack.size > 0 ? (float)self.haveBytes / (float)pack.size : 0.0f;
+    long long cur = self.haveBytes;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.progressBar.progress = MIN(1.0f, prog);
+        self.detailLabel.text = [NSString stringWithFormat:@"%@ (%.1f / %.1f MB)",
+            [pack.path lastPathComponent],
+            (double)cur / (1024.0 * 1024.0),
+            (double)pack.size / (1024.0 * 1024.0)];
+    });
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    [self.outHandle closeFile];
+    self.outHandle = nil;
+    RosRyuPack *pack = self.queue[self.currentIndex];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    if (error || self.lastStatusCode >= 400) {
+        [fm removeItemAtPath:self.currentPartPath error:nil];
+        if (pack.optional && self.lastStatusCode == 404) {
+            self.currentIndex++;
+            [self downloadNext];
+            return;
+        }
+        NSString *errMsg = error ? error.localizedDescription : [NSString stringWithFormat:@"HTTP %ld on %@", (long)self.lastStatusCode, pack.path];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.statusLabel.text = @"Content download failed";
+            self.detailLabel.text = [NSString stringWithFormat:@"%@\nUpload res/*.npk to /opt/ros-ryu/cdn/ios/res/", errMsg];
+            self.retryButton.hidden = NO;
+        });
+        return;
+    }
+
+    if (pack.sha256.length) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.detailLabel.text = [NSString stringWithFormat:@"Verifying %@...", [pack.path lastPathComponent]];
+        });
+        NSString *actual = RosRyuSHA256File(self.currentPartPath);
+        if (![actual isEqualToString:pack.sha256]) {
+            [fm removeItemAtPath:self.currentPartPath error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.statusLabel.text = @"Verification failed";
+                self.detailLabel.text = [NSString stringWithFormat:@"SHA-256 mismatch on %@", [pack.path lastPathComponent]];
+                self.retryButton.hidden = NO;
+            });
+            return;
+        }
+    }
+
+    [fm removeItemAtPath:self.currentStorePath error:nil];
+    [fm moveItemAtPath:self.currentPartPath toPath:self.currentStorePath error:nil];
+    [fm createFileAtPath:[self.currentStorePath stringByAppendingString:@".ok"] contents:[NSData data] attributes:nil];
+    RosRyuLinkLivePack(pack, self.currentStorePath);
+
+    self.currentIndex++;
+    [self downloadNext];
+}
+
+@end
+
+// --- Login UI ---
 @interface RosRyuLoginVC : UIViewController <UITextFieldDelegate, SFSafariViewControllerDelegate>
 @property (nonatomic, strong) CAGradientLayer *bgGradient;
 @property (nonatomic, strong) UIScrollView *scrollView;
@@ -302,7 +688,7 @@ static void hooked_setPreferredFramesPerSecond(id self, SEL _cmd, NSInteger fps)
     self.signedInLabel.textColor = [UIColor whiteColor];
     self.signedInLabel.textAlignment = NSTextAlignmentCenter;
 
-    self.deployButton = [self styledButton:@"DEPLOY TO LOBBY" bg:[UIColor whiteColor] fg:[UIColor blackColor] action:@selector(handleQuickDeploy)];
+    self.deployButton = [self styledButton:@"DEPLOY TO HOME" bg:[UIColor whiteColor] fg:[UIColor blackColor] action:@selector(handleQuickDeploy)];
     UIButton *logoutBtn = [self styledButton:@"SWITCH ACCOUNT" bg:[UIColor colorWithWhite:1.0 alpha:0.08] fg:[UIColor colorWithWhite:0.8 alpha:1.0] action:@selector(handleLogout)];
 
     self.sessionStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.signedInLabel, self.deployButton, logoutBtn]];
@@ -485,11 +871,13 @@ static void hooked_setPreferredFramesPerSecond(id self, SEL _cmd, NSInteger fps)
 
 @end
 
-static void hooked_ntLogin(id self, SEL _cmd) {
-    NSString *cheatReason = DetectTamperReason();
-    if (cheatReason.length) CaptureAndReportCheat(cheatReason);
-    if (gActiveUser.length && gActiveToken.length) { RosRyuStampUniSDK(gActiveUser, gActiveToken); return; }
+// --- Launch Flow & Delegate Hooks ---
+static void ShowRosRyuLoginOverlay(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (gActiveUser.length && gActiveToken.length) {
+            RosRyuStampUniSDK(gActiveUser, gActiveToken);
+            return;
+        }
         if (!gLoginWindow) {
             gLoginWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
             gLoginWindow.windowLevel = UIWindowLevelAlert + 1;
@@ -499,6 +887,88 @@ static void hooked_ntLogin(id self, SEL _cmd) {
     });
 }
 
+static void StartEngineAndShowLogin(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gEngineStarted) {
+            gEngineStarted = YES;
+            if (gOrigDidFinish && gAppDelegate) {
+                gOrigDidFinish(gAppDelegate, @selector(application:didFinishLaunchingWithOptions:), gAppInstance, gLaunchOptions);
+            }
+            if (gOrigDidBecomeActive && gAppDelegate && gAppInstance) {
+                gOrigDidBecomeActive(gAppDelegate, @selector(applicationDidBecomeActive:), gAppInstance);
+            }
+        }
+        if (gContentWindow) {
+            gContentWindow.hidden = YES;
+            gContentWindow = nil;
+        }
+        ShowRosRyuLoginOverlay();
+    });
+}
+
+static BOOL hooked_didFinishLaunching(id self, SEL _cmd, id app, id opts) {
+    gAppDelegate = self;
+    gAppInstance = app;
+    gLaunchOptions = opts;
+
+    if (!RosRyuHasMissingRequiredContent()) {
+        gEngineStarted = YES;
+        BOOL res = gOrigDidFinish ? gOrigDidFinish(self, _cmd, app, opts) : YES;
+        ShowRosRyuLoginOverlay();
+        return res;
+    }
+
+    // Hold engine startup until required .npk packs finish downloading into Documents/res/
+    gEngineStarted = NO;
+    gContentWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    gContentWindow.windowLevel = UIWindowLevelAlert + 2;
+    gContentWindow.rootViewController = [[RosRyuContentVC alloc] init];
+    [gContentWindow makeKeyAndVisible];
+    return YES;
+}
+
+static void hooked_didBecomeActive(id self, SEL _cmd, id app) {
+    if (gEngineStarted && gOrigDidBecomeActive) gOrigDidBecomeActive(self, _cmd, app);
+}
+static void hooked_willResignActive(id self, SEL _cmd, id app) {
+    if (gEngineStarted && gOrigWillResignActive) gOrigWillResignActive(self, _cmd, app);
+}
+static void hooked_didEnterBg(id self, SEL _cmd, id app) {
+    if (gEngineStarted && gOrigDidEnterBg) gOrigDidEnterBg(self, _cmd, app);
+}
+static void hooked_willEnterFg(id self, SEL _cmd, id app) {
+    if (gEngineStarted && gOrigWillEnterFg) gOrigWillEnterFg(self, _cmd, app);
+}
+
+static void hooked_setDelegate(id self, SEL _cmd, id delegate) {
+    if (gOrigSetDelegate) gOrigSetDelegate(self, _cmd, delegate);
+    if (!gDelegateHooked && delegate) {
+        gDelegateHooked = YES;
+        Class delCls = [delegate class];
+        Method mFinish = class_getInstanceMethod(delCls, @selector(application:didFinishLaunchingWithOptions:));
+        if (mFinish) gOrigDidFinish = (BOOL (*)(id, SEL, id, id))method_setImplementation(mFinish, (IMP)hooked_didFinishLaunching);
+
+        Method mAct = class_getInstanceMethod(delCls, @selector(applicationDidBecomeActive:));
+        if (mAct) gOrigDidBecomeActive = (void (*)(id, SEL, id))method_setImplementation(mAct, (IMP)hooked_didBecomeActive);
+
+        Method mRes = class_getInstanceMethod(delCls, @selector(applicationWillResignActive:));
+        if (mRes) gOrigWillResignActive = (void (*)(id, SEL, id))method_setImplementation(mRes, (IMP)hooked_willResignActive);
+
+        Method mBg = class_getInstanceMethod(delCls, @selector(applicationDidEnterBackground:));
+        if (mBg) gOrigDidEnterBg = (void (*)(id, SEL, id))method_setImplementation(mBg, (IMP)hooked_didEnterBg);
+
+        Method mFg = class_getInstanceMethod(delCls, @selector(applicationWillEnterForeground:));
+        if (mFg) gOrigWillEnterFg = (void (*)(id, SEL, id))method_setImplementation(mFg, (IMP)hooked_willEnterFg);
+    }
+}
+
+static void hooked_ntLogin(id self, SEL _cmd) {
+    NSString *cheatReason = DetectTamperReason();
+    if (cheatReason.length) CaptureAndReportCheat(cheatReason);
+    if (gActiveUser.length && gActiveToken.length) { RosRyuStampUniSDK(gActiveUser, gActiveToken); return; }
+    ShowRosRyuLoginOverlay();
+}
+
 static void hooked_ntCheckOrder(id self, SEL _cmd, id order) {}
 static void hooked_ntOpenManager(id self, SEL _cmd) {}
 
@@ -506,6 +976,10 @@ __attribute__((constructor))
 static void RosRyuInit(void) {
     Method mFPS = class_getInstanceMethod([CADisplayLink class], @selector(setPreferredFramesPerSecond:));
     if (mFPS) gOrigSetFPS = (void (*)(id, SEL, NSInteger))method_setImplementation(mFPS, (IMP)hooked_setPreferredFramesPerSecond);
+
+    Method mSetDel = class_getInstanceMethod([UIApplication class], @selector(setDelegate:));
+    if (mSetDel) gOrigSetDelegate = (void (*)(id, SEL, id))method_setImplementation(mSetDel, (IMP)hooked_setDelegate);
+
     Class sdkCls = NSClassFromString(@"NtSdkBase");
     if (!sdkCls) return;
     Method mLogin = class_getInstanceMethod(sdkCls, NSSelectorFromString(@"ntLogin"));

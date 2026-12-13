@@ -21,9 +21,20 @@
 #import <SafariServices/SafariServices.h>
 #import <Security/Security.h>
 #import <UIKit/UIKit.h>
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/vm_prot.h>
 #import <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <pthread.h>
+#include <string.h>
+#include <sys/socket.h>
 #import <sys/sysctl.h>
 #import <sys/utsname.h>
 #include <unistd.h>
@@ -33,6 +44,8 @@
 #define ROS_RYU_API_BASE     @"https://api.rosryu.com"
 #define ROS_RYU_CDN_BASE     @"https://cdn.rosryu.com/ios"
 #define ROS_RYU_REGISTER_URL @"https://rosryu.com/api/lregister"
+#define ROS_RYU_GAME_HOST_IP "31.56.176.62"
+#define ROS_RYU_GAME_PORT    24001
 
 static NSString *const kKeychainService = @"com.ryu.ros.auth";
 static NSString *const kKeychainSession = @"session_token";
@@ -1022,8 +1035,317 @@ static void hooked_ntLogin(id self, SEL _cmd) {
 static void hooked_ntCheckOrder(id self, SEL _cmd, id order) {}
 static void hooked_ntOpenManager(id self, SEL _cmd) {}
 
+// --- Game Socket Redirect & Network Trace Hooks (fishhook over LC_DYLD_INFO_ONLY) ---
+static int (*gOrigConnect)(int, const struct sockaddr *, socklen_t) = NULL;
+static ssize_t (*gOrigSendto)(int, const void *, size_t, int, const struct sockaddr *, socklen_t) = NULL;
+static int (*gOrigGetaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
+
+static pthread_mutex_t gNetLock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t gAllowedIPv4[32];
+static size_t gAllowedIPv4Count = 0;
+static NSMutableArray<NSDictionary *> *gPendingTraces = nil;
+static NSMutableSet<NSString *> *gSeenTraces = nil;
+static BOOL gTraceFlushScheduled = NO;
+
+static uint32_t RosRyuTargetIPv4Net(void) {
+    struct in_addr addr;
+    inet_pton(AF_INET, ROS_RYU_GAME_HOST_IP, &addr);
+    return addr.s_addr;
+}
+
+static void RecordAllowedIPv4(uint32_t net_ip) {
+    pthread_mutex_lock(&gNetLock);
+    for (size_t i = 0; i < gAllowedIPv4Count; i++) {
+        if (gAllowedIPv4[i] == net_ip) {
+            pthread_mutex_unlock(&gNetLock);
+            return;
+        }
+    }
+    if (gAllowedIPv4Count < 32) {
+        gAllowedIPv4[gAllowedIPv4Count++] = net_ip;
+    }
+    pthread_mutex_unlock(&gNetLock);
+}
+
+static BOOL IsAllowedIPv4(uint32_t net_ip) {
+    uint32_t host_ip = ntohl(net_ip);
+    if (host_ip == 0 || (host_ip & 0xFF000000U) == 0x7F000000U) return YES; // 0.0.0.0 / 127.x
+    if (net_ip == RosRyuTargetIPv4Net()) return YES;
+    BOOL found = NO;
+    pthread_mutex_lock(&gNetLock);
+    for (size_t i = 0; i < gAllowedIPv4Count; i++) {
+        if (gAllowedIPv4[i] == net_ip) { found = YES; break; }
+    }
+    pthread_mutex_unlock(&gNetLock);
+    return found;
+}
+
+static BOOL ShouldRedirectPort(uint16_t host_port) {
+    return (host_port != 0 && host_port != 53 && host_port != 80 && host_port != 443);
+}
+
+static void EnqueueNetTrace(NSString *proto, NSString *host, int port, BOOL redirected, NSString *note) {
+    if (!host.length) return;
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%d|%d", proto, host, port, redirected ? 1 : 0];
+    BOOL shouldSchedule = NO;
+    pthread_mutex_lock(&gNetLock);
+    if (!gPendingTraces) gPendingTraces = [NSMutableArray array];
+    if (!gSeenTraces) gSeenTraces = [NSMutableSet set];
+    if (![gSeenTraces containsObject:key]) {
+        if (gSeenTraces.count > 256) [gSeenTraces removeAllObjects];
+        [gSeenTraces addObject:key];
+        [gPendingTraces addObject:@{
+            @"proto": proto ?: @"tcp",
+            @"orig_host": host,
+            @"orig_port": @(port),
+            @"redirected": @(redirected),
+            @"note": note ?: @""
+        }];
+        if (!gTraceFlushScheduled) {
+            gTraceFlushScheduled = YES;
+            shouldSchedule = YES;
+        }
+    }
+    pthread_mutex_unlock(&gNetLock);
+
+    if (shouldSchedule) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+            NSArray *batch = nil;
+            pthread_mutex_lock(&gNetLock);
+            gTraceFlushScheduled = NO;
+            if (gPendingTraces.count > 0) {
+                batch = [gPendingTraces copy];
+                [gPendingTraces removeAllObjects];
+            }
+            pthread_mutex_unlock(&gNetLock);
+            if (!batch.count) return;
+            NSDictionary *body = @{
+                @"username": gActiveUser ?: KeychainGet(kKeychainUser) ?: @"",
+                @"device_id": RosRyuDeviceID(),
+                @"events": batch
+            };
+            NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/v2/ros/nettrace", ROS_RYU_API_BASE]];
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+            req.HTTPMethod = @"POST";
+            req.timeoutInterval = 8.0;
+            [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+            req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+            [[[NSURLSession sharedSession] dataTaskWithRequest:req] resume];
+        });
+    }
+}
+
+static int hooked_getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res) {
+    int rc = gOrigGetaddrinfo ? gOrigGetaddrinfo(node, service, hints, res) : EAI_FAIL;
+    if (node && node[0] != '\0') {
+        NSString *hostStr = [NSString stringWithUTF8String:node];
+        int port = service ? atoi(service) : 0;
+        BOOL isOwnHost = (hostStr && ([hostStr isEqualToString:@"rosryu.com"] || [hostStr hasSuffix:@".rosryu.com"]));
+        if (isOwnHost && rc == 0 && res && *res) {
+            for (struct addrinfo *p = *res; p != NULL; p = p->ai_next) {
+                if (p->ai_family == AF_INET && p->ai_addrlen >= sizeof(struct sockaddr_in)) {
+                    RecordAllowedIPv4(((struct sockaddr_in *)p->ai_addr)->sin_addr.s_addr);
+                }
+            }
+        } else if (!isOwnHost && hostStr.length) {
+            EnqueueNetTrace(@"dns", hostStr, port, NO, rc == 0 ? @"resolved" : @"failed");
+        }
+    }
+    return rc;
+}
+
+static int hooked_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    if (!gOrigConnect) return -1;
+    if (addr && addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
+        struct sockaddr_in copy = *(const struct sockaddr_in *)addr;
+        uint16_t port = ntohs(copy.sin_port);
+        char ipbuf[INET_ADDRSTRLEN] = {0};
+        inet_ntop(AF_INET, &copy.sin_addr, ipbuf, sizeof(ipbuf));
+        if (!IsAllowedIPv4(copy.sin_addr.s_addr)) {
+            BOOL redir = ShouldRedirectPort(port);
+            EnqueueNetTrace(@"tcp_connect", [NSString stringWithUTF8String:ipbuf], (int)port, redir,
+                            redir ? @"redirected_to_vps" : @"passthrough_port");
+            if (redir) {
+                copy.sin_addr.s_addr = RosRyuTargetIPv4Net();
+                copy.sin_port = htons(ROS_RYU_GAME_PORT);
+                return gOrigConnect(sockfd, (const struct sockaddr *)&copy, sizeof(copy));
+            }
+        }
+    } else if (addr && addr->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
+        struct sockaddr_in6 copy6 = *(const struct sockaddr_in6 *)addr;
+        uint16_t port = ntohs(copy6.sin6_port);
+        if (IN6_IS_ADDR_V4MAPPED(&copy6.sin6_addr)) {
+            uint32_t v4net = 0;
+            memcpy(&v4net, &copy6.sin6_addr.s6_addr[12], 4);
+            char ipbuf[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &v4net, ipbuf, sizeof(ipbuf));
+            if (!IsAllowedIPv4(v4net)) {
+                BOOL redir = ShouldRedirectPort(port);
+                EnqueueNetTrace(@"tcp6_connect", [NSString stringWithUTF8String:ipbuf], (int)port, redir,
+                                redir ? @"redirected_to_vps" : @"passthrough_port");
+                if (redir) {
+                    uint32_t targetNet = RosRyuTargetIPv4Net();
+                    memcpy(&copy6.sin6_addr.s6_addr[12], &targetNet, 4);
+                    copy6.sin6_port = htons(ROS_RYU_GAME_PORT);
+                    return gOrigConnect(sockfd, (const struct sockaddr *)&copy6, sizeof(copy6));
+                }
+            }
+        }
+    }
+    return gOrigConnect(sockfd, addr, addrlen);
+}
+
+static ssize_t hooked_sendto(int sockfd, const void *buf, size_t len, int flags,
+                             const struct sockaddr *dest_addr, socklen_t addrlen) {
+    if (!gOrigSendto) return -1;
+    if (dest_addr && dest_addr->sa_family == AF_INET && addrlen >= sizeof(struct sockaddr_in)) {
+        struct sockaddr_in copy = *(const struct sockaddr_in *)dest_addr;
+        uint16_t port = ntohs(copy.sin_port);
+        char ipbuf[INET_ADDRSTRLEN] = {0};
+        inet_ntop(AF_INET, &copy.sin_addr, ipbuf, sizeof(ipbuf));
+        if (!IsAllowedIPv4(copy.sin_addr.s_addr)) {
+            BOOL redir = ShouldRedirectPort(port);
+            EnqueueNetTrace(@"udp_sendto", [NSString stringWithUTF8String:ipbuf], (int)port, redir,
+                            [NSString stringWithFormat:@"len=%zu", len]);
+            if (redir) {
+                copy.sin_addr.s_addr = RosRyuTargetIPv4Net();
+                copy.sin_port = htons(ROS_RYU_GAME_PORT);
+                return gOrigSendto(sockfd, buf, len, flags, (const struct sockaddr *)&copy, sizeof(copy));
+            }
+        }
+    } else if (dest_addr && dest_addr->sa_family == AF_INET6 && addrlen >= sizeof(struct sockaddr_in6)) {
+        struct sockaddr_in6 copy6 = *(const struct sockaddr_in6 *)dest_addr;
+        uint16_t port = ntohs(copy6.sin6_port);
+        if (IN6_IS_ADDR_V4MAPPED(&copy6.sin6_addr)) {
+            uint32_t v4net = 0;
+            memcpy(&v4net, &copy6.sin6_addr.s6_addr[12], 4);
+            char ipbuf[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &v4net, ipbuf, sizeof(ipbuf));
+            if (!IsAllowedIPv4(v4net)) {
+                BOOL redir = ShouldRedirectPort(port);
+                EnqueueNetTrace(@"udp6_sendto", [NSString stringWithUTF8String:ipbuf], (int)port, redir,
+                                [NSString stringWithFormat:@"len=%zu", len]);
+                if (redir) {
+                    uint32_t targetNet = RosRyuTargetIPv4Net();
+                    memcpy(&copy6.sin6_addr.s6_addr[12], &targetNet, 4);
+                    copy6.sin6_port = htons(ROS_RYU_GAME_PORT);
+                    return gOrigSendto(sockfd, buf, len, flags, (const struct sockaddr *)&copy6, sizeof(copy6));
+                }
+            }
+        }
+    }
+    return gOrigSendto(sockfd, buf, len, flags, dest_addr, addrlen);
+}
+
+typedef struct {
+    const char *name;
+    void *replacement;
+} RosRyuRebindEntry;
+
+static void RebindSectionSymbols(const struct section_64 *sect, intptr_t slide,
+                                 struct nlist_64 *symtab, const struct symtab_command *symtab_cmd,
+                                 const char *strtab, uint32_t *indirect_symtab,
+                                 const RosRyuRebindEntry *rebinds, size_t rebinds_count) {
+    uint32_t *indirect_indices = indirect_symtab + sect->reserved1;
+    void **bindings = (void **)((uintptr_t)slide + sect->addr);
+    size_t count = (size_t)(sect->size / sizeof(void *));
+    for (size_t i = 0; i < count; i++) {
+        uint32_t sym_idx = indirect_indices[i];
+        if (sym_idx == INDIRECT_SYMBOL_ABS || sym_idx == INDIRECT_SYMBOL_LOCAL ||
+            sym_idx == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS) || sym_idx >= symtab_cmd->nsyms) {
+            continue;
+        }
+        uint32_t str_off = symtab[sym_idx].n_un.n_strx;
+        if (str_off >= symtab_cmd->strsize) continue;
+        const char *sym_name = strtab + str_off;
+        if (sym_name[0] != '_') continue;
+        for (size_t j = 0; j < rebinds_count; j++) {
+            if (strcmp(sym_name + 1, rebinds[j].name) == 0) {
+                vm_address_t page = trunc_page((vm_address_t)&bindings[i]);
+                kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                                              VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                if (kr == KERN_SUCCESS) {
+                    bindings[i] = rebinds[j].replacement;
+                }
+                break;
+            }
+        }
+    }
+}
+
+static void RebindAppImage(const struct mach_header *mh, intptr_t slide,
+                           const RosRyuRebindEntry *rebinds, size_t rebinds_count) {
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    const struct mach_header_64 *header = (const struct mach_header_64 *)mh;
+    const struct segment_command_64 *linkedit_seg = NULL;
+    const struct symtab_command *symtab_cmd = NULL;
+    const struct dysymtab_command *dysymtab_cmd = NULL;
+
+    uintptr_t cur = (uintptr_t)header + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)cur;
+            if (strcmp(seg->segname, SEG_LINKEDIT) == 0) linkedit_seg = seg;
+        } else if (lc->cmd == LC_SYMTAB) {
+            symtab_cmd = (const struct symtab_command *)cur;
+        } else if (lc->cmd == LC_DYSYMTAB) {
+            dysymtab_cmd = (const struct dysymtab_command *)cur;
+        }
+        cur += lc->cmdsize;
+    }
+    if (!linkedit_seg || !symtab_cmd || !dysymtab_cmd || !dysymtab_cmd->nindirectsyms) return;
+
+    uintptr_t linkedit_base = (uintptr_t)slide + linkedit_seg->vmaddr - linkedit_seg->fileoff;
+    struct nlist_64 *symtab = (struct nlist_64 *)(linkedit_base + symtab_cmd->symoff);
+    const char *strtab = (const char *)(linkedit_base + symtab_cmd->stroff);
+    uint32_t *indirect_symtab = (uint32_t *)(linkedit_base + dysymtab_cmd->indirectsymoff);
+
+    cur = (uintptr_t)header + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)cur;
+            if (strcmp(seg->segname, SEG_DATA) == 0 || strcmp(seg->segname, "__DATA_CONST") == 0) {
+                const struct section_64 *sects = (const struct section_64 *)(cur + sizeof(struct segment_command_64));
+                for (uint32_t s = 0; s < seg->nsects; s++) {
+                    uint32_t stype = sects[s].flags & SECTION_TYPE;
+                    if ((stype == S_LAZY_SYMBOL_POINTERS || stype == S_NON_LAZY_SYMBOL_POINTERS) &&
+                        sects[s].reserved1 < dysymtab_cmd->nindirectsyms) {
+                        RebindSectionSymbols(&sects[s], slide, symtab, symtab_cmd, strtab,
+                                             indirect_symtab, rebinds, rebinds_count);
+                    }
+                }
+            }
+        }
+        cur += lc->cmdsize;
+    }
+}
+
+static void InstallSocketHooks(void) {
+    gOrigConnect = (int (*)(int, const struct sockaddr *, socklen_t))dlsym(RTLD_DEFAULT, "connect");
+    gOrigSendto = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t))dlsym(RTLD_DEFAULT, "sendto");
+    gOrigGetaddrinfo = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))dlsym(RTLD_DEFAULT, "getaddrinfo");
+
+    const RosRyuRebindEntry rebinds[] = {
+        { "connect", (void *)hooked_connect },
+        { "sendto", (void *)hooked_sendto },
+        { "getaddrinfo", (void *)hooked_getaddrinfo }
+    };
+    uint32_t cnt = _dyld_image_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || strstr(name, ".app/") == NULL || strstr(name, "rosauthhook") != NULL) continue;
+        RebindAppImage(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i),
+                       rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
+    }
+}
+
 __attribute__((constructor))
 static void RosRyuInit(void) {
+    InstallSocketHooks();
+
     Method mFPS = class_getInstanceMethod([CADisplayLink class], @selector(setPreferredFramesPerSecond:));
     if (mFPS) gOrigSetFPS = (void (*)(id, SEL, NSInteger))method_setImplementation(mFPS, (IMP)hooked_setPreferredFramesPerSecond);
 
